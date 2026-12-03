@@ -340,15 +340,11 @@ sub _check_dmarc {
   return if index($from_addr, '@') == -1;
   my $from_domain = ($pms->get('From:first:addr:host'))[0];
 
-  my $mfrom_domain = ($pms->get('EnvelopeFrom:first:addr:host'))[0];
-  if (!defined $mfrom_domain) {
-    $mfrom_domain = ($pms->get('From:first:addr:domain'))[0];
-    return if !defined $mfrom_domain;
-    dbg("EnvelopeFrom header not found, using From");
-  }
-  if(!is_fqdn_valid($mfrom_domain)) {
-    dbg("Invalid domain name $mfrom_domain");
-    return;
+  # the domain of the envelope sender the SPF result is for
+  my ($mfrom_domain) = ($pms->{spf_sender} // '') =~ /([^\@]*)\z/;
+  if (!is_fqdn_valid($mfrom_domain)) {
+    dbg("no valid domain for an SPF mfrom result");
+    undef $mfrom_domain;
   }
 
   my $spf_status = 'none';
@@ -368,8 +364,13 @@ sub _check_dmarc {
   elsif ($pms->{spf_helo_softfail})  { $spf_helo_status = 'softfail'; }
 
   my $dmarc = Mail::DMARC::PurePerl->new();
-  # use our Net::DNS::Resolver object, as for Mail::DKIM's ADSP lookups
-  $dmarc->set_resolver($self->{main}->{resolver}->get_resolver);
+  # our resolver's settings, but each lookup is resent after 1 s, 3 s in all
+  my $res = $self->{main}->{resolver}->get_resolver;
+  $dmarc->set_resolver(Net::DNS::Resolver->new(
+    nameservers => [$res->nameservers], port => $res->port,
+    force_v4 => $res->force_v4, udppacketsize => $res->udppacketsize,
+    tcp_timeout => $res->tcp_timeout, dnsrch => 0, defnames => 0,
+    retrans => 1, retry => 2));
   $dmarc->source_ip($lasthop->{ip});
   $dmarc->header_from_raw($from_addr);
 
@@ -396,11 +397,11 @@ sub _check_dmarc {
                 { secs => $timeout, deadline => $pms->{master_deadline} });
   my $err = $timer->run_and_catch(sub {
     $dmarc->spf([
-      {
+      (defined $mfrom_domain ? {
         scope  => 'mfrom',
         domain => $mfrom_domain,
         result => $spf_status,
-      },
+      } : ()),
       {
         scope  => 'helo',
         domain => $lasthop->{lc_helo},
@@ -410,11 +411,11 @@ sub _check_dmarc {
     $result = $dmarc->validate();
   });
   if ($timer->timed_out()) {
-    dbg("timed out after $timeout s evaluating domain $mfrom_domain");
+    dbg("timed out after $timeout s evaluating domain $from_domain");
     return;
   }
   if ($err) {
-    dbg("error while evaluating domain $mfrom_domain: $err");
+    dbg("error while evaluating domain $from_domain: $err");
     return;
   }
 
@@ -458,9 +459,14 @@ sub _check_dmarc {
   if (defined $pms->{dmarc_result} && $pms->{conf}->{dmarc_save_reports}) {
     my $rua = eval { $result->published()->rua(); };
     if (defined $rua && index($rua, 'mailto:') >= 0) {
-      eval { $dmarc->save_aggregate(); };
-      if ($@) {
-        info("report could not be saved: $@");
+      # checking the rua addresses makes DNS queries: within dmarc_timeout too
+      my $save_timer = Mail::SpamAssassin::Timeout->new(
+                    { secs => $timeout, deadline => $pms->{master_deadline} });
+      my $save_err = $save_timer->run_and_catch(sub { $dmarc->save_aggregate(); });
+      if ($save_timer->timed_out()) {
+        info("report could not be saved: timed out after $timeout s");
+      } elsif (defined $save_err) {
+        info("report could not be saved: $save_err");
       } else {
         dbg("report will be sent to $rua");
       }

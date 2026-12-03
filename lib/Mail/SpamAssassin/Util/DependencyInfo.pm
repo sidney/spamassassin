@@ -47,7 +47,7 @@ our @MODULES = (
 },
 {
   'module' => 'HTML::Parser',
-  'version' => '3.43',
+  'version' => '3.72',
   'desc' => 'HTML is used for an ever-increasing amount of email so this dependency
   is unavoidable.  Run "perldoc -q html" for additional information.',
 },
@@ -221,7 +221,7 @@ our @OPTIONAL_MODULES = (
 },
 {
   module => 'IO::Socket::SSL',
-  version => 1.76,
+  version => 1.994,
   desc => 'If you wish to use SSL encryption to communicate between spamc and
   spamd (the --ssl option to spamd), you need to install this
   module. (You will need the OpenSSL libraries and use the
@@ -237,13 +237,12 @@ our @OPTIONAL_MODULES = (
 },
 {
   module => 'Mail::DKIM',
-  version => '0.31',
-  recommended_min_version => '0.37',
+  version => '0.40',
   desc => 'If this module is installed and the DKIM plugin is enabled,
   SpamAssassin will perform DKIM signature verification when DKIM-Signature
   header fields are present in the message headers, and check ADSP rules
   (e.g. anti-phishing) when a mail message does not contain a valid author
-  domain signature. Version 0.37 or later is needed to fully support ADSP.'
+  domain signature.'
 },
 {
   module => 'DBI',
@@ -316,7 +315,7 @@ our @OPTIONAL_MODULES = (
 },
 {
   module => 'Archive::Zip',
-  version => 0,
+  version => '1.34',
   desc => 'Archive::Zip provides an interface to ZIP archive files.
   It is used by the optional OLEVBMacro Plugin and Archive handler.',
 },
