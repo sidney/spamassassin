@@ -78,7 +78,6 @@ use Fcntl;
 use Errno qw(ENOENT EACCES EEXIST);
 use POSIX qw(:sys_wait_h WIFEXITED WIFSIGNALED WIFSTOPPED WEXITSTATUS
              WTERMSIG WSTOPSIG);
-use Mail::SpamAssassin::Constants qw(MAX_URI_NESTING);
 
 ###########################################################################
 
@@ -510,11 +509,7 @@ sub is_valid_utf_8 {
   #   [\x00-\x7F] | [\xC0-\xDF][\x80-\xBF] |
   #   [\xE0-\xEF][\x80-\xBF]{2} | [\xF0-\xF4][\x80-\xBF]{3}
   #
-  # one run or sequence per match: a single match over the whole string
-  # keeps backtracking state for every character
-  my $s = $_[0];
-  pos($s) = 0;
-  1 while $s =~ /\G (?: [\x00-\x7F]+ |
+  $_[0] =~ /^ (?: [\x00-\x7F] |
                   [\xC2-\xDF] [\x80-\xBF] |
                   \xE0 [\xA0-\xBF] [\x80-\xBF] |
                   [\xE1-\xEC] [\x80-\xBF]{2} |
@@ -522,8 +517,7 @@ sub is_valid_utf_8 {
                   [\xEE-\xEF] [\x80-\xBF]{2} |
                   \xF0 [\x90-\xBF] [\x80-\xBF]{2} |
                   [\xF1-\xF3] [\x80-\xBF]{3} |
-                  \xF4 [\x80-\x8F] [\x80-\xBF]{2} )/xgc;
-  return ((pos($s) // 0) == length($s)) ? 1 : 0;
+                  \xF4 [\x80-\x8F] [\x80-\xBF]{2} )* \z/xs ? 1 : 0;
 }
 
 =item C<idn_to_ascii($domain)>
@@ -1310,32 +1304,6 @@ sub decode_dns_question_entry {
 
 ###########################################################################
 
-# Encode keeps every charset name it looks up until the process ends,
-# so a message gets at most this many distinct names looked up.
-use constant MAX_CHARSET_NAMES => 16;
-use constant MAX_CHARSET_NAME_LENGTH => 40;  # RFC 2978
-my %charset_names;  # find_charset_encoding() results, by lowercased name
-
-# Empty the find_charset_encoding() cache.  Mail::SpamAssassin::parse()
-# calls this for each message.
-sub clear_charset_names {
-  %charset_names = ();
-}
-
-# Encode::find_encoding() for a charset name declared in a message
-sub find_charset_encoding {
-  my $name = lc $_[0];
-  return $charset_names{$name} if exists $charset_names{$name};
-  if (length($name) > MAX_CHARSET_NAME_LENGTH ||
-      scalar(keys %charset_names) >= MAX_CHARSET_NAMES) {
-    dbg("util: charset name not looked up: %s", $name);
-    return;
-  }
-  return $charset_names{$name} = Encode::find_encoding($name);
-}
-
-###########################################################################
-
 my %ct_cache;  # parse_content_type() results, by raw header value
 
 # Empty the parse_content_type() cache.  Mail::SpamAssassin::parse() calls
@@ -1620,17 +1588,14 @@ sub uri_list_canonicalize {
   my $redirector_patterns = shift;
 
   my @uris;
-  my ($rb, $nesting_cut);
+  my $rb;
   if (ref($_[0]) eq 'ARRAY') {
     # New call style:
     # - reference to array of redirector_patterns
     # - reference to array of URIs
     # - reference to $self->{main}->{registryboundaries}
-    # - optional reference to a scalar, set to 1 if nesting went
-    #   deeper than MAX_URI_NESTING levels
     @uris = @{$_[0]};
     $rb = $_[1];
-    $nesting_cut = $_[2];
   } else {
     # Old call style:
     # - reference to array of redirector_patterns
@@ -1640,17 +1605,7 @@ sub uri_list_canonicalize {
 
   # make sure we catch bad encoding tricks
   my @nuris;
-  # nested URIs are pushed onto @uris below, so the loop visits them one
-  # level after another; stop after MAX_URI_NESTING levels
-  my ($n, $level, $level_end) = (0, 0, scalar @uris);
   for my $uri (@uris) {
-    if ($n++ == $level_end) {
-      if (++$level > MAX_URI_NESTING) {
-        $$nesting_cut = 1 if ref $nesting_cut;
-        last;
-      }
-      $level_end = @uris;
-    }
     # sometimes we catch URLs on multiple lines
     $uri =~ s/\n//g;
 
@@ -2048,19 +2003,15 @@ sub helper_app_pipe_open {
 sub helper_app_pipe_open_windows {
   my ($fh, $stdinfile, $duperr2out, @cmdline) = @_;
 
-  # use a traditional open(FOO, "cmd |"), quoting the program and any
-  # argument with whitespace so that each element stays one argument
-  for my $i (0 .. $#cmdline) {
-    $cmdline[$i] = '"'.$cmdline[$i].'"'
-      if ($i == 0 || $cmdline[$i] =~ /\s/) && $cmdline[$i] !~ /^\".*\"$/;
-  }
+  # use a traditional open(FOO, "cmd |")
+  $cmdline[0] = '"'.$cmdline[0].'"' if ($cmdline[0] !~ /^\".*\"$/);
   my $cmd = join(' ', @cmdline);
   if ($stdinfile) { $cmd .= qq/ < "$stdinfile"/; }
   if ($duperr2out) {
     # Support custom file target for STDERR, if ">file" specified
     # Caller must make sure the destination is safe and untainted
     if ($duperr2out =~ /^>/) {
-      $cmd .= ' 2>"'.substr($duperr2out, 1).'"';
+      $cmd .= " 2$duperr2out";
     } else {
       $cmd .= " 2>&1";
     }
@@ -2620,12 +2571,7 @@ our $header_address_re = qr/^
     # ... allow whitespace in localpart
     < \s*+ ( [^>\@]*+ \S+ | (?: [^>\@\s]++ | \s++ (?=[^>\@\s]) )++ | ) \s* >
     # some output duplicate enclosures..
-    # (a "<" right after "\S>" can only reach ends tried already from
-    # earlier in the run, except through a quoted string with white space)
-    (?: \s* < \s*+ (?:
-      (?: (?<!\S><) | (?! " (?:[^"\\\s]++|\\\S)*+ " ) ) " (?:[^"\\]++|\\.)*+ " \S+ |
-      (?<!\S><) (?: \S+ | )
-    ) \s* > )*
+    (?: \s* < \s*+ (?: (?: " (?:[^"\\]++|\\.)*+ " )? \S+ | ) \s* > )*
   |
     # or standalone email or phrase
     (?:
@@ -2721,8 +2667,7 @@ sub _parse_header_addresses {
     # Check relaxed <> capture
     if (defined $2) {
       # Remove comments (no nested support here)
-      # a later start inside a failed run fails the same way
-      $address =~ s/\((?:[^()\\]++|\\.)*+(?:\)|(*SKIP)(*FAIL))//gs;
+      $address =~ s/\((?:|(?:[^()\\]++|\\.)*+)\)//gs;
       # Validate as somewhat email looking
       if ($address !~ /^$header_address_mailre$/) {
         $invalid = 1;
@@ -2748,8 +2693,7 @@ sub _parse_header_addresses {
           $newphrase .= $qs;
         } else {
           # Remove comments (no nested support here)
-          # a later start inside a failed run fails the same way
-          $nqs =~ s/\((?:[^()\\]++|\\.)*+(?:\)|(*SKIP)(*FAIL))//gs;
+          $nqs =~ s/\((?:|(?:[^()\\]++|\\.)*+)\)//gs;
           $newphrase .= $nqs;
         }
       }

@@ -130,9 +130,7 @@ sub check_welcomelist_bounce_relays {
 
   my $found_received = 0;
   my $fullhdr = '';
-  my @lines = $pristine =~ /^(.*)$/gm;
-  for my $i (0 .. $#lines) {
-    my $line = $lines[$i];
+  foreach my $line ($pristine =~ /^(.*)$/gm) {
     if (!defined $line) { return 0; }
 
     # don't bother until we see a line with "Received:" in it
@@ -148,8 +146,6 @@ sub check_welcomelist_bounce_relays {
     }
 
     next unless ($fullhdr =~ /^[> ]*Received:/i);
-    # scan a header once, after its last continuation line
-    next if $i < $#lines && $lines[$i + 1] =~ /^\s/;
     while ($fullhdr =~ /\s(\S+\.\S+)\s/gs) {
       return 1 if $self->_relay_is_in_welcomelist_bounce_relays($pms, $1);
     }

@@ -166,7 +166,7 @@ sub _run {      # private
   # it will not require malloc() be called if it fires
   my $timedout = 0;
 
-  my($oldalarm, $handler, $near_outer);
+  my($oldalarm, $handler);
   if (defined $secs) {
     # stop the timer, collect remaining time
     $oldalarm = alarm(0);  # 0 when disarmed, undef on error
@@ -184,16 +184,6 @@ sub _run {      # private
     # dbg("timed: %s stopping timer, time left %.3f s%s", $id, $oldalarm2,
     #     !$oldalarm ? '' : sprintf(", reported as %.3f s", $oldalarm));
       $oldalarm = $oldalarm2 < 1 ? 1 : $oldalarm2;
-    }
-    # an alarm not set here counts as an outer timer only if something handles SIGALRM
-    if ($oldalarm && (!@expiration || !defined $expiration[0])) {
-      my $h = $SIG{ALRM};
-      if (!defined $h || $h eq '' || $h eq 'DEFAULT' || $h eq 'IGNORE') {
-        dbg("timed: %s ignoring an alarm with no handler, %s s left", $id, $oldalarm);
-        $oldalarm = 0;
-      }
-      # alarm() gives whole seconds: within a second of $secs it is not shorter
-      $near_outer = 1  if $oldalarm && $oldalarm + 1 >= $secs;
     }
     $self->{end_time} = $start_time + $secs;  # needed by reset()
     # Re-arm before dying: the die is often caught by an inner eval (the one
@@ -218,7 +208,7 @@ sub _run {      # private
       $self->{timed_out} = 1;
       &$handler;
 
-    } elsif ($oldalarm && $oldalarm < $secs && !$near_outer) {  # run under an outer timer
+    } elsif ($oldalarm && $oldalarm < $secs) {  # run under an outer timer
       # just restore outer timer, a timeout signal will be handled there
     # dbg("timed: %s alarm(%.3f) - outer", $id, $oldalarm);
       $expiration[0] = $start_time + $oldalarm;
@@ -228,8 +218,6 @@ sub _run {      # private
 
     } else {  # run under a timer specified with this call
       local $SIG{ALRM} = $handler;  # ensure closed scope here
-      # alarm(0) on leaving this block, before the local above is undone
-      my $disarm = bless [], 'Mail::SpamAssassin::Timeout::Disarm';
       my $isecs = int($secs);
       $isecs++  if $secs > int($isecs);  # ceiling
     # dbg("timed: %s alarm(%d)", $id, $isecs);
@@ -353,8 +341,6 @@ sub reset {
     alarm(2);  # mercifully grant two additional seconds
   }
 }
-
-sub Mail::SpamAssassin::Timeout::Disarm::DESTROY { alarm(0) }
 
 ###########################################################################
 

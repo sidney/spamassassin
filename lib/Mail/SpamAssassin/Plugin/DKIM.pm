@@ -135,7 +135,6 @@ use Mail::SpamAssassin::Plugin;
 use Mail::SpamAssassin::Logger;
 use Mail::SpamAssassin::Timeout;
 use Mail::SpamAssassin::Util qw(idn_to_ascii);
-use Mail::SpamAssassin::Constants qw(MAX_ADSP_DOMAINS);
 use version;
 
 use strict;
@@ -521,9 +520,6 @@ continues without the DKIM result. A numeric value is optionally suffixed
 by a time unit (s, m, h, d, w, indicating seconds (default), minutes, hours,
 days, weeks).
 
-The key lookups for the signatures of a message share one such time, and
-the ADSP lookups for its author domains another.
-
 =item dkim_max_signatures n             (default: 5)
 
 Maximum number of DKIM signatures that are verified per message, from 1
@@ -723,12 +719,11 @@ sub _dkim_load_modules {
           $eval_stat);
     } else {
       my $version = Mail::DKIM::Verifier->VERSION;
-      if (version->parse($version) >= version->parse(0.40)) {
+      if (version->parse($version) >= version->parse(0.31)) {
         dbg("dkim: using Mail::DKIM version $version");
       } else {
         info("dkim: Mail::DKIM $version is older than the required ".
-             "minimal version 0.40, its DNS lookups do not use ".
-             "SpamAssassin's resolver");
+             "minimal version 0.31, suggested upgrade to 0.37 or later!");
       }
       if (version->parse($version) >= version->parse(0.40)) {
         # Let Mail::DKIM use our interface to Net::DNS::Resolver.
@@ -1249,10 +1244,6 @@ sub _check_dkim_adsp {
   # collect only fully qualified domain names, allow '-', think of IDN
   my @author_domains = grep { /.\.[a-z-]{2,}\z/si }
                             keys %{$pms->{dkim_author_domains}};
-  if (@author_domains > MAX_ADSP_DOMAINS) {
-    @author_domains = (sort @author_domains)[0 .. MAX_ADSP_DOMAINS - 1];
-    $pms->{msg}->{'dkim_adsp_truncated'} = 1;
-  }
 
   my %label =
    ('D' => 'discardable', 'A' => 'all', 'U' => 'unknown', 'N' => 'nxdomain',
@@ -1269,17 +1260,6 @@ sub _check_dkim_adsp {
     $practices_as_string = 'no author domains, ignored';
 
   } else {
-
-    # one dkim_timeout for the lookups of all author domains; Mail::DKIM
-    # stops the timer while it waits for each query, so give our resolver,
-    # which it uses for them, the same deadline
-    my $timeout = $pms->{conf}->{dkim_timeout};
-    my $deadline = $pms->{master_deadline};
-    if ($timeout && $timeout > 0) {
-      my $t = Time::HiRes::time() + $timeout;
-      $deadline = $t  if !defined $deadline || $t < $deadline;
-    }
-    local $self->{main}->{resolver}->{send_deadline} = $deadline;
 
     foreach my $author_domain (@author_domains) {
       my $adsp;
@@ -1342,18 +1322,13 @@ sub _check_dkim_adsp {
         } elsif (!$self->_dkim_load_modules()) {
           dbg("dkim: adsp not retrieved, module Mail::DKIM not available");
 
-        } elsif (defined $deadline && Time::HiRes::time() >= $deadline) {
-          # the lookups of earlier author domains used up the time
-          dbg("dkim: adsp not retrieved, no time left for domain %s",
-              $author_domain);
-          $pms->{msg}->{'dkim_adsp_truncated'} = 1;
-
         } else {  # do the ADSP DNS lookup
           my $timemethod = $self->{main}->time_method("check_dkim_adsp");
 
           my $practices;  # author domain signing practices object
+          my $timeout = $pms->{conf}->{dkim_timeout};
           my $timer = Mail::SpamAssassin::Timeout->new(
-                    { secs => $timeout, deadline => $deadline });
+                    { secs => $timeout, deadline => $pms->{master_deadline} });
           my $err = $timer->run_and_catch(sub {
             eval {
               if (Mail::DKIM::AuthorDomainPolicy->UNIVERSAL::can("fetch")) {

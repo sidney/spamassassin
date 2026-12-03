@@ -27,18 +27,8 @@ use Mail::SpamAssassin::PDF::Filter::ASCII85Decode;
 use Mail::SpamAssassin::PDF::Filter::Decrypt;
 use Encode qw(from_to);
 use Carp;
-use Scalar::Util qw(refaddr);
 
 my $debug;  # debugging level
-
-# Form XObject draws followed in one document; a draw costs time whatever
-# the size of the form
-my $MAX_FORM_DRAWS = 1000;
-
-# Operands kept for one content operator
-my $MAX_OPERANDS = 64;
-# Objects in one document: the largest object number the PDF specification allows
-my $MAX_OBJECTS = 8388607;
 
 my %abbreviations = (
     '/BPC'  => '/BitsPerComponent',
@@ -128,27 +118,14 @@ sub parse {
     $self->{is_encrypted} = 0;
     $self->{is_protected} = 0;
     $self->{bytes_decoded} = 0;
-    # the object graph may share nodes or contain cycles: walk each node once
-    $self->{visited} = {};
-    $self->{xref_seen} = {};
-    $self->{forms_active} = {};
-    $self->{form_draws} = 0;
 
 
     $self->{core} = Mail::SpamAssassin::PDF::Core->new($data);
 
-    # an object takes at least a byte, so there are no more xref entries than
-    # bytes of data
-    seek($self->{core}->{fh},0,2);
-    $self->{xref_left} = tell($self->{core}->{fh});
-    $self->{xref_left} = $MAX_OBJECTS if $self->{xref_left} > $MAX_OBJECTS;
-
     # Parse header
     $self->{version} = $self->{core}->get_version();
 
-    # only for a timeout of its own: evals below can catch this die, and the
-    # caller's handler (Mail::SpamAssassin::Timeout) re-arms the alarm
-    local $SIG{ALRM} = sub {die "__TIMEOUT__\n"} if (defined($self->{timeout}));
+    local $SIG{ALRM} = sub {die "__TIMEOUT__\n"};
     alarm($self->{timeout}) if (defined($self->{timeout}));
 
     eval {
@@ -174,14 +151,11 @@ sub parse {
 
             # Parse catalog
             my $root = $self->{trailer}->{'/Root'};
-            # /OpenAction is usually given as a reference
-            $self->_contain('open action', sub {
+            if (defined($root->{'/OpenAction'}) && ref($root->{'/OpenAction'}) eq 'HASH') {
                 $root->{'/OpenAction'} = $self->_dereference($root->{'/OpenAction'});
-            });
-            if (ref($root->{'/OpenAction'}) eq 'HASH') {
                 $self->{context}->open_action($root->{'/OpenAction'}) if $self->{context}->can('open_action');
                 debug('trace',"Calling _parse_action");
-                $self->_contain('open action', sub { $self->_parse_action($root->{'/OpenAction'}) });
+                $self->_parse_action($root->{'/OpenAction'});
             }
             if (defined($root->{'/AA'}) ) {
                 # Additional Actions
@@ -244,12 +218,6 @@ sub _parse_xref {
     my ($self,$pos) = @_;
     my $core = $self->{core};
 
-    # stop a /Prev chain that loops back
-    if ( defined($pos) && $self->{xref_seen}->{$pos}++ ) {
-        debug('xref',"xref section at offset $pos already parsed, /Prev loop ignored");
-        return 1;
-    }
-
     $core->pos($pos);
     my $token = eval { $core->get_token(); } // '';
     if ( $token ne 'xref' ) {
@@ -279,7 +247,6 @@ sub _parse_xref {
             my $gen = $core->get_number();
             my $type = $core->get_primitive();
             next unless $type eq 'n';
-            die "Too many xref entries" if --$self->{xref_left} < 0;
             my $key = "$i $gen R";
             $self->{xref}->{$key} = $offset unless defined($self->{xref}->{$key});
         }
@@ -309,8 +276,6 @@ sub _parse_xref_stream {
     my $template = 'H'.($xref->{'/W'}->[0]*2).'H'.($xref->{'/W'}->[1]*2).'H'.($xref->{'/W'}->[2]*2);
     my @index = defined($xref->{'/Index'}) ? @{$xref->{'/Index'}} : (0,$xref->{'/Size'});
     die "Odd number of elements in index while parsing xref stream" if (scalar(@index) % 2 != 0);
-    # entries of no width hold nothing, however many /Size or /Index count
-    @index = () if $width == 0;
 
     my $o = 0;
     for (my $i=0;$i<scalar(@index);$i+=2) {
@@ -320,9 +285,7 @@ sub _parse_xref_stream {
             $o+=$width;
             if ( $type == 0 ) {
                 next;
-            }
-            die "Too many xref entries" if --$self->{xref_left} < 0;
-            if ( $type == 1 ) {
+            } elsif ( $type == 1 ) {
                 my ($offset,$gen) = @fields;
                 my $key = "$n $gen R";
                 $self->{xref}->{$key} = $offset unless defined($self->{xref}->{$key});
@@ -441,24 +404,13 @@ sub _parse_encrypt {
 
 }
 
-# Run $code. An error in it ends only that part of the document, unless it
-# is a timer or the byte limit, which end the parse.
-sub _contain {
-    my ($self,$what,$code) = @_;
-    return 1 if eval { $code->(); 1 };
-    die $@ if $@ =~ /__alarm__ignore__|^__TIMEOUT__$|over max_bytes/;
-    debug('trace',"$what skipped: $@");
-    return 0;
-}
-
 sub _parse_info {
     my ($self,$info) = @_;
     $info = $self->_dereference($info);
-    return unless ref($info) eq 'HASH';
+    return unless defined($info);
 
     foreach (keys %{$info}) {
         $info->{$_} = $self->_dereference($info->{$_});
-        next unless defined($info->{$_});
         _to_utf8($info->{$_});
     }
 
@@ -468,10 +420,7 @@ sub _parse_info {
 sub _parse_pages {
     my ($self,$node,$parent_node) = @_;
     $node = $self->_dereference($node);
-    return unless ref($node) eq 'HASH';
-
-    # a node listed twice in /Kids, or listing an ancestor, is read once
-    return $node if ref($node) && $self->{visited}->{'page '.refaddr($node)}++;
+    return unless defined($node);
 
     # inherit properties
     $parent_node = {} unless defined($parent_node);
@@ -489,10 +438,7 @@ sub _parse_pages {
 
     if ( $node->{'/Type'} eq '/Pages' ) {
         $node->{'/Kids'} = $self->_dereference($node->{'/Kids'});
-        return $node unless ref($node->{'/Kids'}) eq 'ARRAY';
-        for my $kid (@{$node->{'/Kids'}}) {
-            $self->_contain('page tree node', sub { $self->_parse_pages($kid, $node) });
-        }
+        $self->_parse_pages($_, $node) for (@{$node->{'/Kids'}});
     } elsif ( $node->{'/Type'} eq '/Page' ) {
         $node->{'/MediaBox'} = $self->_dereference($node->{'/MediaBox'});
         my $process_page = 1;
@@ -500,27 +446,21 @@ sub _parse_pages {
         $node->{page_number} = scalar(@{$self->{pages}});
 
         # call page begin handler
-        $process_page = 0 unless $self->_contain('page', sub {
-            $process_page = $self->{context}->page_begin($node) if $self->{context}->can('page_begin');
-        });
+        $process_page = $self->{context}->page_begin($node) if $self->{context}->can('page_begin');
 
         # Annotations are parsed for every page, even when the context declines
         # to process the page body.  Link annotations are where URIs live, and a
         # phisher can put the link on any page; skipping them would hide the URI
         # entirely.  This is cheap -- a dict lookup per annotation -- unlike the
         # content stream rendering below.
-        $self->_contain('annotations', sub {
-            $self->_parse_annotations($node->{'/Annots'},$node);
-        }) if (defined($node->{'/Annots'}));
+        $self->_parse_annotations($node->{'/Annots'},$node) if (defined($node->{'/Annots'}));
 
         if ( $process_page ) {
-            $self->_contain('page content', sub {
-                $node->{'/Resources'} = $self->_parse_resources($node->{'/Resources'}) if (defined($node->{'/Resources'}));
-                $self->_parse_contents($node->{'/Contents'},$node) if (defined($node->{'/Contents'}));
+            $node->{'/Resources'} = $self->_parse_resources($node->{'/Resources'}) if (defined($node->{'/Resources'}));
+            $self->_parse_contents($node->{'/Contents'},$node) if (defined($node->{'/Contents'}));
 
-                # call page end handler
-                $self->{context}->page_end($node) if $self->{context}->can('page_end');
-            });
+            # call page end handler
+            $self->{context}->page_end($node) if $self->{context}->can('page_end');
         }
 
     } else {
@@ -534,16 +474,13 @@ sub _parse_pages {
 sub _parse_annotations {
     my ($self,$annots,$page) = @_;
     $annots = $self->_dereference($annots);
-    return unless ref($annots) eq 'ARRAY';
+    return unless defined($annots);
 
     for my $ref (@$annots) {
-        $self->_contain('annotation', sub {
-            my $annot = $self->_dereference($ref);
-            return unless ref($annot) eq 'HASH';
-            if ( defined($annot->{'/Subtype'}) && $annot->{'/Subtype'} eq '/Link' && defined($annot->{'/A'}) ) {
-                $self->_parse_action($annot->{'/A'},$annot->{'/Rect'},$page);
-            }
-        });
+        my $annot = $self->_dereference($ref);
+        if ( defined($annot->{'/Subtype'}) && $annot->{'/Subtype'} eq '/Link' && defined($annot->{'/A'}) ) {
+            $self->_parse_action($annot->{'/A'},$annot->{'/Rect'},$page);
+        }
     }
 
 }
@@ -551,14 +488,12 @@ sub _parse_annotations {
 sub _parse_action {
     my ($self,$action,$rect,$page) = @_;
     $action = $self->_dereference($action);
-    return unless ref($action) eq 'HASH';
-    my $type = $action->{'/S'} // '';
+    return unless defined($action);
 
-    if ( $type eq '/URI' ) {
+    if ( $action->{'/S'} eq '/URI' ) {
         # /URI may be given as an indirect reference to a string object
         my $location = $self->_dereference($action->{'/URI'});
         if ( defined($location) ) {
-            $location =~ s/^\s+//;
             if ( $location !~ /^[a-z]+:/i && $location =~ /^[^\s\/?#]+\.[^\s\/?#]+/ ) {
                 # Schemeless URI that looks like a hostname — most viewers
                 # treat these as http://, so normalize for downstream rules.
@@ -566,19 +501,16 @@ sub _parse_action {
             }
             if ( $location =~ /^[a-z]+:/i ) {
                 $rect = $self->_dereference($rect);
-                $rect = undef unless ref($rect) eq 'ARRAY';
-                $_ = $self->_dereference($_) for (@{$rect || []});
+                $_ = $self->_dereference($_) for (@{$rect});
                 $self->{context}->uri($location,$rect,$page) if $self->{context}->can('uri');
             }
         }
     }
-    if ( $type eq '/JavaScript' ) {
+    if ( $action->{'/S'} eq '/JavaScript' ) {
         $self->{context}->javascript($action->{'/JS'}) if $self->{context}->can('javascript');
     }
 
     if ( defined($action->{'/Next'}) ) {
-        # follow each action's /Next once
-        return if ref($action) && $self->{visited}->{'next '.refaddr($action)}++;
         # can be array or dict
         if ( ref($action->{'/Next'}) eq 'ARRAY' ) {
             $self->_parse_action($_) for @{$action->{'/Next'}};
@@ -592,9 +524,7 @@ sub _parse_action {
 sub _parse_resources {
     my ($self,$resources) = @_;
     $resources = $self->_dereference($resources);
-    return unless ref($resources) eq 'HASH';
-    # read each resource dictionary once (form XObjects may point back)
-    return $resources if $self->{visited}->{'resources '.refaddr($resources)}++;
+    return unless defined($resources);
 
     $resources->{'/XObject'} = $self->_parse_xobject($resources->{'/XObject'}) if (defined($resources->{'/XObject'}));
     return $resources;
@@ -603,17 +533,14 @@ sub _parse_resources {
 sub _parse_xobject {
     my ($self,$xobject) = @_;
     $xobject = $self->_dereference($xobject);
-    return unless ref($xobject) eq 'HASH';
+    return unless defined($xobject);
 
     for my $name (keys %$xobject) {
         my $ref = $xobject->{$name};
         my $obj = $xobject->{$name} = $self->_dereference($ref);
-        # skip malformed entries rather than abort the whole document
-        next unless ref($obj) eq 'HASH';
-        my $subtype = $obj->{'/Subtype'} // '';
-        if ( $subtype eq '/Image' ) {
+        if ( $obj->{'/Subtype'} eq '/Image' ) {
             $obj->{'/ColorSpace'} = $self->_dereference($obj->{'/ColorSpace'});
-        } elsif ( $subtype eq '/Form' ) {
+        } elsif ( $obj->{'/Subtype'} eq '/Form' ) {
             $obj->{'/Resources'} = $self->_parse_resources($obj->{'/Resources'}) if (defined($obj->{'/Resources'}));
         }
     }
@@ -636,33 +563,20 @@ sub _parse_contents {
         Q  => sub { $context->restore_state() },
         cm => sub { $context->concat_matrix(@_) },
         Do => sub {
-            my $xobjects = ref($resources) eq 'HASH' ? $resources->{'/XObject'} : undef;
-            my $xobj = ref($xobjects) eq 'HASH' && defined($_[0]) ? $xobjects->{$_[0]} : undef;
-            unless (ref($xobj) eq 'HASH') {
-                debug('trace','XObject '.($_[0] // '').' not found');
+            my $xobj = $resources->{'/XObject'}->{$_[0]};
+            unless (defined($xobj)) {
+                warn "XObject $_[0] not found: ";
                 return;
             }
             $xobj->{_name} = $_[0];
-            my $subtype = $xobj->{'/Subtype'} // '';
-            if ( $subtype eq '/Image' ) {
+            if ( $xobj->{'/Subtype'} eq '/Image' ) {
                 $context->draw_image($xobj,$page) if $self->{context}->can('draw_image');
-            } elsif ( $subtype eq '/Form' ) {
-                # skip a form drawn from its own content
-                my $form_id = refaddr($xobj);
-                if ( $self->{forms_active}->{$form_id} ) {
-                    debug('trace',"Form XObject $_[0] draws itself, skipped");
-                    return;
-                }
-                if ( ++$self->{form_draws} > $MAX_FORM_DRAWS ) {
-                    debug('trace',"Form XObject $_[0] not drawn, over $MAX_FORM_DRAWS draws");
-                    return;
-                }
-                local $self->{forms_active}->{$form_id} = 1;
+            } elsif ( $xobj->{'/Subtype'} eq '/Form' ) {
                 $context->save_state();
                 if (defined($xobj->{'/Matrix'})) {
                     my $matrix = $xobj->{'/Matrix'};
                     $matrix = $self->_dereference($matrix) if ref($matrix) ne 'ARRAY';
-                    $context->concat_matrix(@{$matrix}) if ref($matrix) eq 'ARRAY';
+                    $context->concat_matrix(@{$matrix});
                 }
                 $self->_parse_contents($xobj, $page, $xobj->{'/Resources'});
                 $context->restore_state();
@@ -703,18 +617,15 @@ sub _parse_contents {
         debug('tokens',"$type: $token");
         if ( $type != Mail::SpamAssassin::PDF::Core::TYPE_OP ) {
             push(@params,$token);
-            shift(@params) if @params > $MAX_OPERANDS;
             next;
         }
         if ( $token eq 'BI' ) {
-            $self->_contain('inline image', sub {
-                my $image = $self->_parse_inline_image($core);
-                $context->draw_image($image,$page) if $self->{context}->can('draw_image');
-            });
+            my $image = $self->_parse_inline_image($core);
+            $context->draw_image($image,$page) if $self->{context}->can('draw_image');
             next;
         }
         if ( defined($dispatch{$token}) ) {
-            $self->_contain("operator $token", sub { $dispatch{$token}->(@params) });
+            $dispatch{$token}->(@params);
         }
         @params = ();
     }
@@ -781,9 +692,7 @@ sub _get_obj {
 
 sub _dereference {
     my ($self,$obj) = @_;
-    my %seen;
     while ( defined($obj) && !ref($obj) && $obj =~ /^\d+ \d+ R$/ ) {
-        die "Reference loop at object $obj" if $seen{$obj}++;
         $obj = $self->_get_obj($obj);
     }
     return $obj;
@@ -848,14 +757,13 @@ sub _get_stream_data {
         return $self->{stream_cache}->{$offset};
     }
 
-    my $stream_data = $self->_read_stream($offset,$length);
+    $self->{core}->pos($offset);
+    read($self->{core}->{fh},my $stream_data,$length);
     if (defined($self->{core}->{crypt})) {
         $self->{core}->{crypt}->set_current_object($stream_obj->{_objnum}, $stream_obj->{_gennum});
         $stream_data = $self->{core}->{crypt}->decrypt($stream_data);
     }
     $self->{core}->assert_token('endstream');
-    # a stream with no filter counts as it is: many can share one part of the data
-    $self->_count_decoded($stream_data) unless @filters;
 
     for (my $i=0;$i<scalar(@filters);$i++) {
         my $filter = $self->_dereference($filters[$i]);
@@ -869,7 +777,7 @@ sub _get_stream_data {
             $stream_data = $f->decode($stream_data,$self->_decode_limit());
         } elsif ( $filter eq '/ASCII85Decode' ) {
             my $f = Mail::SpamAssassin::PDF::Filter::ASCII85Decode->new();
-            $stream_data = $f->decode($stream_data,$self->_decode_limit());
+            $stream_data = $f->decode($stream_data);
         } else {
             die "Filter $filter not implemented";
         }
@@ -892,19 +800,6 @@ sub _count_decoded {
     $self->{bytes_decoded} += length($data // '');
     die "Stream data over max_bytes ($self->{max_bytes})\n"
         if defined($self->{max_bytes}) && $self->{bytes_decoded} > $self->{max_bytes};
-}
-
-# read the stream data at $offset; read() allocates the length it is given
-# before reading, so /Length from the file is cut to what the file holds
-sub _read_stream {
-    my ($self,$offset,$length) = @_;
-    my $fh = $self->{core}->{fh};
-    seek($fh,0,2);
-    my $left = tell($fh);
-    $self->{core}->pos($offset);
-    $left -= tell($fh);
-    read($fh,my $data,$length > $left ? $left : $length);
-    return $data;
 }
 
 #
@@ -948,7 +843,8 @@ sub _get_image_data {
 
     # Read and decrypt raw stream bytes (mirrors _get_stream_data, but uncached since
     # the result here is image-specific and not what other callers expect).
-    my $stream_data = $self->_read_stream($offset,$length);
+    $self->{core}->pos($offset);
+    read($self->{core}->{fh},my $stream_data,$length);
     if (defined($self->{core}->{crypt})) {
         $self->{core}->{crypt}->set_current_object($stream_obj->{_objnum}, $stream_obj->{_gennum});
         $stream_data = $self->{core}->{crypt}->decrypt($stream_data);
@@ -966,7 +862,7 @@ sub _get_image_data {
             $stream_data = $f->decode($stream_data,$self->_decode_limit());
         } elsif ( $filter eq '/ASCII85Decode' ) {
             my $f = Mail::SpamAssassin::PDF::Filter::ASCII85Decode->new();
-            $stream_data = $f->decode($stream_data,$self->_decode_limit());
+            $stream_data = $f->decode($stream_data);
         } elsif ( $filter eq '/DCTDecode' ) {
             # Whatever we have so far is a complete JPEG file; return it as-is.
             return ('jpeg', $stream_data);
@@ -1106,8 +1002,6 @@ sub extract_images {
 
         my $w = $desc->{width}  || 0;
         my $h = $desc->{height} || 0;
-        # sizes are whole numbers
-        next if grep { !/^[0-9]+\z/ } $w, $h;
 
         if ( $max_pixels && $w && $h && ($w * $h) > $max_pixels ) {
             debug('image', "image $idx skipped: ${w}x${h} exceeds max_pixels=$max_pixels");
@@ -1116,8 +1010,6 @@ sub extract_images {
 
         my ($format, $bytes) = eval { $self->_get_image_data($desc->{dict}) };
         if ( $@ ) {
-            # a timer ends the extraction, not one image
-            die $@ if $@ =~ /__alarm__ignore__|^__TIMEOUT__$/;
             chomp(my $e = $@);
             debug('image', "image $idx decode error: $e");
             next;
@@ -1135,19 +1027,6 @@ sub extract_images {
     }
 
     return \@images;
-}
-
-# The parsed objects can refer to each other in a loop, which perl does not
-# free, so empty them when the parser goes.
-sub DESTROY {
-    my $self = shift;
-    for my $obj ( values %{$self->{object_cache} || {}} ) {
-        if ( ref($obj) eq 'HASH' ) {
-            %$obj = ();
-        } elsif ( ref($obj) eq 'ARRAY' ) {
-            @$obj = ();
-        }
-    }
 }
 
 # PDFDocEncoding mapping table from Adobe specs
