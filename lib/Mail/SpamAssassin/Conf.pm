@@ -855,9 +855,10 @@ e.g.
         return $MISSING_REQUIRED_VALUE;
       }
       my $listname = $1;  # corresponds to arg in check_uri_host_in_wblist()
+      my @addrs = split(/\s+/, $2);
       # note: must not factor out dereferencing, as otherwise
       # subhashes would spring up in a copy and be lost
-      $conf->{parser}->add_to_addrlist ($listname, split(/\s+/, $2));
+      $conf->{parser}->add_to_addrlist ($conf->addrlist_key($listname), @addrs);
     }
   });
 
@@ -3830,6 +3831,10 @@ skip them completely. Disabled with 0.
 
 Like body_part_scan_size, for "rawbody" type rules.
 
+It is also the most that is kept of a text part that a handler returns, such
+as an HTML file from an archive.  A message with a part that was cut gets the
+C<HANDLER_TEXT_LIMIT_EXCEEDED> rule.
+
 =cut
 
   push (@cmds, {
@@ -4427,6 +4432,11 @@ value may be null.
 
 =back
 
+_TABLE_ is replaced by the table name in the query text.  _USERNAME_,
+_MAILBOX_ and _DOMAIN_ are passed to the database as bound parameters.
+With PostgreSQL through ODBC, the CONCAT example below works with
+C<UseServerSidePrepare=0> in the DSN.
+
 The query must be one continuous line in order to parse correctly.
 
 A setting in a later row overrides the same setting in an earlier row, so the
@@ -4645,7 +4655,8 @@ Maximum handler chain depth (guards against deeply nested archives).
 
 =item handler_max_parts n               (default: 1000)
 
-Maximum total synthetic parts produced per message.
+Maximum total synthetic parts produced per message.  Parts beyond that number
+are left out.  The message then gets the C<HANDLER_PART_LIMIT_EXCEEDED> rule.
 
 =item handler_max_bytes n               (default: 50000000)
 
@@ -4654,8 +4665,14 @@ Total extracted-bytes budget across the handler chain for one message.
 =item handler_time_limit n              (default: 10)
 
 Per-invocation timeout, in seconds, for a single handler running on a single
-part.  The whole-pass budget is the existing scan-wide time limit, not a
-separate setting.
+part.
+
+=item handler_max_time n                (default: 30)
+
+Total time, in seconds, for all the handler calls of one message.  The text
+parts of the message are handled first.  Once the time is used up the remaining
+parts are not handled.  The message then gets the C<HANDLER_TIME_EXCEEDED>
+rule.
 
 =cut
 
@@ -4683,6 +4700,13 @@ separate setting.
   push (@cmds, {
     setting => 'handler_time_limit',
     default => 10,
+    is_admin => 1,
+    type => $CONF_TYPE_NUMERIC,
+  });
+
+  push (@cmds, {
+    setting => 'handler_max_time',
+    default => 30,
     is_admin => 1,
     type => $CONF_TYPE_NUMERIC,
   });
@@ -5502,13 +5526,13 @@ sub trim_rules {
     push(@all_rules, $self->get_rule_keys($rule_type));
   }
 
-  my @rules_to_keep = grep(/$rec/o, @all_rules);
+  my @rules_to_keep = grep(/$rec/, @all_rules);
 
   if (@rules_to_keep == 0) {
     die "config: trim_rules: all rules excluded, nothing to test\n";
   }
 
-  my @meta_tests    = grep(/$rec/o, $self->get_rule_keys('meta_tests'));
+  my @meta_tests    = grep(/$rec/, $self->get_rule_keys('meta_tests'));
   foreach my $meta (@meta_tests) {
     push(@rules_to_keep, $self->add_meta_depends($meta))
   }
@@ -5747,6 +5771,16 @@ sub register_eval_rule {
 
 ###########################################################################
 
+# conf key of a list named in enlist_addrlist or check_*_in_list: an
+# address-list setting keeps its name, any other list is prefixed ENL_
+sub addrlist_key {
+  my ($self, $listname) = @_;
+  my $cmd = $self->{parser}->{command_luts}->{$listname};
+  return $listname if $cmd && $cmd->{setting} eq $listname &&
+                      $cmd->{type} == $CONF_TYPE_ADDRLIST;
+  return "ENL_$listname";
+}
+
 sub clone {
   my ($self, $source, $dest) = @_;
 
@@ -5758,6 +5792,9 @@ sub clone {
   }
 
   my %done;
+
+  # drop lists added to $dest after $source was copied (a user's own)
+  delete @{$dest}{grep { /^ENL_/ && !exists $source->{$_} } keys %{$dest}};
 
   # keys that should not be copied in ->clone().
   # bug 4179: include want_rebuild_for_type, so that if a user rule
@@ -5785,7 +5822,7 @@ sub clone {
   }
 
   # two-level hashes
-  foreach my $key (qw(uri_host_lists askdns)) {
+  foreach my $key (qw(uri_host_lists askdns uri_detail)) {
     my $v = $source->{$key};
     my $dest_key_ref = $dest->{$key} = {};  # must start from scratch!
     while(my($k2,$v2) = each %{$v}) {
