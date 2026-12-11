@@ -58,7 +58,7 @@ BEGIN {
       FANN_TRAIN_INCREMENTAL FANN_TRAIN_QUICKPROP FANN_TRAIN_RPROP);
   }
 }
-use Storable qw(retrieve);
+use Storable qw(store retrieve);
 use File::Copy qw(copy);
 use File::Spec;
 use Errno qw(EXDEV);
@@ -113,11 +113,6 @@ Whether to use Neural Network, if it is available.
 =item neuralnetwork_data_dir dirname (default: undef)
 
 Where NeuralNetwork plugin will store its data.
-
-Per-user files in this directory are named after the lowercased username.
-Every byte of the username other than C<a-z>, C<0-9> and C<< ._@~:,=+- >> is
-written as C<%XX> (uppercase hex), so each username maps to a single file name
-inside this directory.
 
 =item neuralnetwork_min_text_len n (default: 256)
 
@@ -581,7 +576,7 @@ sub _text_to_features {
       if (defined $conf->{neuralnetwork_dsn} && $self && $self->{dbh}) {
         # SQL vocabulary is updated via training-buffer flush at retrain time
       } else {
-        $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $self->_user_file_part() . '.data');
+        $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . lc($self->{main}->{username}) . '.data');
         $vocab_path = Mail::SpamAssassin::Util::untaint_file_path($vocab_path);
         eval {
           store(\%vocabulary, $vocab_path) or die "store failed";
@@ -646,20 +641,6 @@ sub _text_to_features {
 }
 
 sub learn_message {
-  my ($self, $params) = @_;
-
-  # the model lock is released here whatever way the learn ends, so that a die
-  # during it, such as the time limit's, does not leave the model locked
-  my $ret;
-  my $ok = eval { $ret = $self->_learn_message($params); 1 };
-  my $err = $@;
-  my $locked = delete $self->{locked_file};
-  $self->{main}->{locker}->safe_unlock($locked) if defined $locked;
-  die $err unless $ok;
-  return $ret;
-}
-
-sub _learn_message {
   my ($self, $params) = @_;
   my $isspam = $params->{isspam};
   my $msg = $params->{msg};
@@ -734,7 +715,6 @@ sub _learn_message {
     dbg("Cannot acquire lock on '$dataset_path', skipping learning");
     return;
   }
-  $self->{locked_file} = $dataset_path;
 
   # Extract the per-message token lists and labels
   my @email_token_lists = map { $_->{tokens} } @training_data;
@@ -765,12 +745,14 @@ sub _learn_message {
   my ($feature_vectors, $vocab_size, $vocab_keys_ref) = _text_to_features($self, $self->{main}->{conf}, $nn_data_dir, $update_vocab, $isspam, undef, @email_token_lists);
 
   unless ($feature_vectors && @$feature_vectors) {
+    $locker->safe_unlock($dataset_path);
     return;
   }
 
   my $num_input = scalar(@{$feature_vectors->[0]{vec}});
   if ($num_input == 0) {
     dbg("No valid features found in message, skipping learning");
+    $locker->safe_unlock($dataset_path);
     return;
   }
 
@@ -784,6 +766,7 @@ sub _learn_message {
     if (defined $msg && defined $msgid && length($msgid) > 0) {
       $self->_save_msgid_to_neural_seen($msgid, $isspam);
     }
+    $locker->safe_unlock($dataset_path);
     return 1;
   }
 
@@ -800,6 +783,7 @@ sub _learn_message {
       if (defined $msg && defined $msgid && length($msgid) > 0) {
         $self->_save_msgid_to_neural_seen($msgid, $isspam);
       }
+      $locker->safe_unlock($dataset_path);
       return 0;
     }
   }
@@ -830,6 +814,7 @@ sub _learn_message {
     if (defined $msg && defined $msgid && length($msgid) > 0) {
       $self->_save_msgid_to_neural_seen($msgid, $isspam);
     }
+    $locker->safe_unlock($dataset_path);
     return 1;
   }
 
@@ -896,7 +881,7 @@ sub _learn_message {
 
   my $model_saved = $self->_save_model_atomic(
     $network, $dataset_path, $lock1_mtime,
-    $locked_vocab_keys_ref, $locked_num_input, $nn_data_dir);
+    $locked_vocab_keys_ref, $locked_num_input, $nn_data_dir, $locker);
 
   if ($model_saved) {
     dbg("Model saved to '$dataset_path' (input:$locked_num_input)");
@@ -1022,7 +1007,7 @@ sub forget_message {
     # Vocabulary terms were removed, retrain so the model stays consistent
     if ($deleted_count > 0) {
       my $nn_data_dir  = Mail::SpamAssassin::Util::untaint_file_path($conf->{neuralnetwork_data_dir});
-      my $dataset_path = $self->_model_path($nn_data_dir);
+      my $dataset_path = File::Spec->catfile($nn_data_dir, 'fann-' . $lc_user . '.model');
       if (-d $nn_data_dir && -f $dataset_path) {
         my $full_vocab_ref  = $self->_load_vocabulary_from_sql($username);
         my $full_terms      = ref($full_vocab_ref) eq 'HASH' ? ($full_vocab_ref->{terms} || {}) : {};
@@ -1150,7 +1135,7 @@ sub neuralnetwork_dump_database {
   if ($toks) {
     my $terms = $vocabulary->{terms} || {};
     foreach my $term (sort keys %$terms) {
-      next if defined $regex && $term !~ /$regex/;
+      next if defined $regex && $term !~ /$regex/o;
       my $t = $terms->{$term} || {};
       my $out_term = utf8::is_utf8($term) ? encode('UTF-8', $term) : $term;
       printf($template, 0.0, $t->{total} || 0, $t->{spam} || 0, $t->{docs} || 0,
@@ -1340,7 +1325,7 @@ sub _retrain_from_vocabulary {
     %vocabulary = %{$vocab_ref} if ref($vocab_ref) eq 'HASH';
   }
   if (!keys %{$vocabulary{terms} || {}}) {
-    my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $self->_user_file_part() . '.data');
+    my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . lc($self->{main}->{username}) . '.data');
     if (-f $vocab_path) {
       eval {
         my $ref = retrieve($vocab_path);
@@ -1533,19 +1518,6 @@ sub _retrain_from_vocabulary {
 
 # Rename $src to $dst atomically. Falls back to copy+unlink when rename(2)
 # fails with EXDEV (src and dst on different filesystems).
-# Storable's store() empties the file before it writes and removes the file
-# when the write dies, for example on the time limit.  This one writes a new
-# file beside the old one and renames it over the old one.
-sub store {
-  my ($ref, $path) = @_;
-  my $tmp = "$path.new.$$";
-  return 1 if eval { Storable::store($ref, $tmp) && rename($tmp, $path) };
-  my $err = $@;
-  unlink($tmp);
-  die $err if $err ne '';
-  return 0;
-}
-
 sub _rename_or_copy {
   my ($src, $dst) = @_;
   return 1 if rename($src, $dst);
@@ -2567,22 +2539,9 @@ sub _load_model_vocab_from_sql {
   return $vocab_ref;
 }
 
-# Returns the lowercased username as a single file name component for the
-# per-user files in neuralnetwork_data_dir: every byte other than
-# [a-z0-9._@~:,=+-] is written as %XX, so '/' and '\' cannot leave the
-# directory and distinct usernames never share a file.  Names made only of
-# those characters keep the file names they had before.
-sub _user_file_part {
-  my ($self) = @_;
-  my $user = lc($self->{main}->{username} // '');
-  utf8::encode($user) if utf8::is_utf8($user);
-  $user =~ s/([^a-z0-9._\@~:,=+-])/sprintf('%%%02X', ord($1))/ge;
-  return $user;
-}
-
 sub _model_vocab_path {
   my ($self, $nn_data_dir) = @_;
-  return File::Spec->catfile($nn_data_dir, 'model-vocab-' . $self->_user_file_part() . '.data');
+  return File::Spec->catfile($nn_data_dir, 'model-vocab-' . lc($self->{main}->{username}) . '.data');
 }
 
 # the cached model and vocabulary are per user (spamd serves many in turn)
@@ -2595,15 +2554,11 @@ sub signal_user_changed {
   undef $self->{_neural_model_load_time};
   delete $self->{_model_vocab_cache};
   delete $self->{_model_vocab_cache_t};
-  delete $self->{_vocab_cache};
-  delete $self->{_vocab_cache_time};
-  delete $self->{_file_vocab_cache};
-  delete $self->{_file_vocab_cache_time};
 }
 
 sub _model_path {
   my ($self, $nn_data_dir) = @_;
-  return File::Spec->catfile($nn_data_dir, 'fann-' . $self->_user_file_part() . '.model');
+  return File::Spec->catfile($nn_data_dir, 'fann-' . lc($self->{main}->{username}) . '.model');
 }
 
 sub _get_visible_text {
@@ -2715,7 +2670,7 @@ sub _save_meta {
   } else {
     eval {
       my $username   = lc($self->{main}->{username});
-      my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $self->_user_file_part() . '.data');
+      my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $username . '.data');
       $vocab_path    = Mail::SpamAssassin::Util::untaint_file_path($vocab_path);
       if (-f $vocab_path) {
         my $ref = retrieve($vocab_path);
@@ -2772,7 +2727,7 @@ sub _load_vocabulary {
     }
 
     if (!keys %{$vocabulary{terms} || {}}) {
-      my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $self->_user_file_part() . '.data');
+      my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $username . '.data');
       if (-f $vocab_path) {
         eval {
           my $ref = retrieve($vocab_path);
@@ -2800,7 +2755,7 @@ sub _load_vocabulary {
 
 sub _save_model_atomic {
   my ($self, $network, $dataset_path, $lock1_mtime,
-      $locked_vocab_keys_ref, $locked_num_input, $nn_data_dir) = @_;
+      $locked_vocab_keys_ref, $locked_num_input, $nn_data_dir, $locker) = @_;
 
   my $tmp_path;
   my $file_mode   = 0666 & ~umask();
@@ -2819,6 +2774,7 @@ sub _save_model_atomic {
     if (defined $tmp_path && -f $tmp_path) {
       unlink($tmp_path) or info("Cannot remove temp model file '$tmp_path': $!");
     }
+    $locker->safe_unlock($dataset_path);
     return 0;
   }
 
@@ -2860,6 +2816,7 @@ sub _save_model_atomic {
       unlink($tmp_path) or info("Cannot remove temp model file '$tmp_path': $!");
     }
   };
+  $locker->safe_unlock($dataset_path);
   return $model_saved;
 }
 
@@ -2889,7 +2846,7 @@ sub _periodic_retrain_if_needed {
     @current_vocab_keys = sort keys %$terms;
     $current_vocab_size = scalar @current_vocab_keys;
   } else {
-    my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $self->_user_file_part() . '.data');
+    my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $username . '.data');
     $vocab_path    = Mail::SpamAssassin::Util::untaint_file_path($vocab_path);
     if (-f $vocab_path) {
       my $ref = eval { retrieve($vocab_path) };

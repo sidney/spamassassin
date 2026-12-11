@@ -87,8 +87,6 @@ my %file_type_map = (
     'tgz'   => 'application/gzip',
     'tif'   => 'image/tiff',
     'tiff'  => 'image/tiff',
-    'vbe'   => 'text/vbscript',
-    'vbs'   => 'text/vbscript',
     'webp'  => 'image/webp',
     'zip'   => 'application/zip',
 );
@@ -104,7 +102,7 @@ my %mime_type_map = (
     'application/acrobat'        => 'application/pdf',
     'text/pdf'                   => 'application/pdf',
     'text/x-pdf'                 => 'application/pdf',
-    # JavaScript: text/javascript is canonical (a Script handler type).
+    # JavaScript: text/javascript is canonical (the JavaScript handler's type).
     'application/javascript'     => 'text/javascript',
     'application/x-javascript'   => 'text/javascript',
     'application/ecmascript'     => 'text/javascript',
@@ -117,15 +115,9 @@ my %mime_type_map = (
     'text/livescript'            => 'text/javascript',
     'text/x-javascript'          => 'text/javascript',
     'text/x-ecmascript'          => 'text/javascript',
-    # VBScript: text/vbscript is canonical (a Script handler type).
-    'application/vbscript'       => 'text/vbscript',
-    'application/x-vbscript'     => 'text/vbscript',
-    'application/x-vbs'          => 'text/vbscript',
-    'text/x-vbscript'            => 'text/vbscript',
-    'text/vbs'                   => 'text/vbscript',
     # JSON: application/json is canonical.  JSON-LD and the +json structured
     # types are data, not script; aliasing them keeps a <script type=...> block
-    # of this kind out of the Script handler (and ready for a JSON handler).
+    # of this kind out of the JavaScript handler (and ready for a JSON handler).
     'application/ld+json'        => 'application/json',
     'text/json'                  => 'application/json',
     'text/x-json'                => 'application/json',
@@ -267,23 +259,14 @@ sub header {
     # in the pristine copy.  Fields that decide how the message is parsed
     # and scored (MIME structure, originator, subject...) are still stored
     # after the cap, a few of each.
-    my $replace;
     if (@{ $self->{'header_order'} || [] } >= MAX_HEADER_FIELDS) {
       $self->{'truncated_header'} = 1;
       $self->{'too_many_header_fields'} = 1;
-      return unless $ESSENTIAL_HEADERS{$key};
-      # past the limit for its name a field replaces the last one stored, so
-      # that the last field of a name is the same one as without the cap
-      $replace =
-        @{ $self->{'headers'}->{$key} || [] } >= MAX_ESSENTIAL_HEADER_FIELDS;
+      return unless $ESSENTIAL_HEADERS{$key} &&
+        @{ $self->{'headers'}->{$key} || [] } < MAX_ESSENTIAL_HEADER_FIELDS;
     }
 
-    if ($replace) {
-      pop @{ $self->{'headers'}->{$key} };
-      pop @{ $self->{'raw_headers'}->{$key} };
-    } else {
-      push @{ $self->{'header_order'} }, $rawkey;
-    }
+    push @{ $self->{'header_order'} }, $rawkey;
     if ( !exists $self->{'headers'}->{$key} ) {
       $self->{'headers'}->{$key} = [];
       $self->{'raw_headers'}->{$key} = [];
@@ -526,20 +509,9 @@ sub decode_and_normalize {
     # subroutine _normalize() to return Unicode text.  See Bug 7133
     #
     # Pass an undeclared charset through as undef, not us-ascii, so
-    # _normalize() can detect it (e.g. undeclared UTF-16).  Not for a
-    # text/plain or text/html part of the message without a byte order
-    # mark: a reader does not show that as UTF-16, so it is read as us-ascii.
-    # The same for one with a mark that is not valid UTF-16 to its end.
-    my $declared = $self->{charset};
-    if ((!defined $declared || $declared eq '') && !$self->{synthetic}
-        && $self->effective_type =~ m{^text/(?:plain|html)\z}
-        && ($text !~ /^(?:\xff\xfe|\xfe\xff)/
-            || !eval { Encode::decode('UTF-16', $text,
-                         Encode::FB_CROAK | Encode::LEAVE_SRC); 1 })) {
-      $declared = 'us-ascii';
-    }
+    # _normalize() can detect it (e.g. undeclared UTF-16).
     $character_semantics = 1;  # $text will be in characters
-    $text = _normalize($text, $declared, 1); # bytes to chars
+    $text = _normalize($text, $self->{charset}, 1); # bytes to chars
   } elsif ($charset =~ /^(?:US-ASCII|UTF-8)\z/i) {
     if ($text !~ tr/\x00-\x7F//c) {
       # all-ASCII, keep as octets (utf8 flag off)
@@ -572,27 +544,12 @@ sub decode_and_normalize {
 
 # Detect UTF-16 and its byte order.  Returns an Encode decoder -- UTF-16 when
 # there is a BOM (it consumes the BOM and takes the byte order from it), or
-# UTF-16LE / UTF-16BE when the spaces or the NUL bytes show the byte order --
-# or undef when the data does not look like UTF-16.  With a true second
-# argument (the charset is declared UTF-16), the byte order with more spaces
-# (U+0020) in the whole text is tried first.  The NUL test examines only the
-# first 1024 bytes.
+# UTF-16LE / UTF-16BE when the NUL bytes show the byte order -- or undef when
+# the data does not look like UTF-16.  Only the first 1024 bytes are examined.
 sub detect_utf16 {
 	if( $_[0] =~ /^(?:\xff\xfe|\xfe\xff)/ ) {
 		dbg( "message: detect_utf16: found BOM" );
 		return Encode::find_encoding("UTF-16");
-	}
-
-	# Text declared UTF-16: the byte order with more spaces in the whole
-	# text
-	if( $_[1] ) {
-		my( $le, $be ) = ( 0, 0 );
-		$le++ while $_[0] =~ /\G(?:..)*?\x20\x00/gs;
-		$be++ while $_[0] =~ /\G(?:..)*?\x00\x20/gs;
-		if( $le != $be ) {
-			dbg( "message: detect_utf16: UTF-16%s by its spaces", $le > $be ? 'LE' : 'BE' );
-			return Encode::find_encoding( $le > $be ? "UTF-16LE" : "UTF-16BE" );
-		}
 	}
 
 	# In UTF-16 text that is mostly ASCII, the high byte of each code unit is
@@ -708,32 +665,26 @@ sub _normalize {
 
   if ($charset_declared eq '' || $charset_declared =~ /^UTF[ -]?16/i) {
     # Undeclared, or declared UTF-16: raw UTF-16 is full of NUL bytes that no
-    # text rule can match.  A BOM, the byte order of the spaces (declared
-    # UTF-16 only) or the NUL pattern found by detect_utf16() wins over the
-    # label
+    # text rule can match.  A BOM or the NUL pattern found by detect_utf16()
+    # wins over the label, since spammers use UTF-16 without a BOM or declared
+    # byte order (https://bz.apache.org/SpamAssassin/show_bug.cgi?id=7252).
     # Failing that, a UTF-16 label is trusted: its byte order if it names one,
     # else big-endian (RFC 2781).  Undeclared text that is not UTF-16 is left
     # to the detection fallbacks below.
     #
-    # With a BOM, the spaces or the NUL pattern the data is known to be
-    # UTF-16, so decode leniently: a lone surrogate (legal in a JavaScript
-    # string, e.g. a pair split across two string literals) becomes U+FFFD
-    # instead of failing the whole part.  A label alone is weaker evidence, so
-    # that decode stays strict.
-    #
-    # The lenient check must be exactly FB_DEFAULT (0), without LEAVE_SRC:
-    # Encode::Unicode before Encode 2.99 (e.g. core Encode of perl <= 5.28)
-    # croaks on a malformed surrogate whenever check is non-zero, LEAVE_SRC
-    # included.  With check 0 Encode never modifies the source anyway.
-    my $decoder = detect_utf16( $_[0], $charset_declared ne '' );
+    # With a BOM or the NUL pattern the data is known to be UTF-16, so decode
+    # leniently: a lone surrogate (legal in a JavaScript string, e.g. a pair
+    # split across two string literals) becomes U+FFFD instead of failing the
+    # whole part.  A label alone is weaker evidence, so that decode stays strict.
+    my $decoder = detect_utf16( $_[0] );
     my $check = Encode::FB_DEFAULT;
     if (!defined $decoder && $charset_declared ne '') {
       $decoder = Encode::find_encoding(
                    $charset_declared =~ /LE\z/i ? 'UTF-16LE' : 'UTF-16BE');
-      $check = Encode::FB_CROAK | Encode::LEAVE_SRC;
+      $check = Encode::FB_CROAK;
     }
     if (defined $decoder) {
-      if (eval { $rv = $decoder->decode($_[0], $check); defined $rv }) {
+      if (eval { $rv = $decoder->decode($_[0], $check | Encode::LEAVE_SRC); defined $rv }) {
         dbg("message: decoded as charset %s, declared %s",
           $decoder->name, $charset_declared);
         utf8::encode($rv) if !$return_decoded;
@@ -778,7 +729,7 @@ sub _normalize {
       $chset = 'UTF-8'; $decoder = $enc_utf8;
     } else {
       $chset = $charset_declared;
-      $decoder = Mail::SpamAssassin::Util::find_charset_encoding($chset);
+      $decoder = Encode::find_encoding($chset);
       if (!$decoder && $chset =~ /^GB[ -]?18030(?:-20\d\d)?\z/i) {
         $decoder = Encode::find_encoding('GBK');  # a subset of GB18030
         dbg("message: no decoder for a declared charset %s, using GBK",
@@ -898,12 +849,6 @@ sub _normalize {
   return $rv;
 }
 
-# The canonical type for a MIME type, after the aliases in %mime_type_map
-sub canonical_type {
-  my ($type) = @_;
-  return $mime_type_map{$type} // $type;
-}
-
 # Parse effective content type (Bug 6260, 6439)
 sub effective_type {
   my ($self) = @_;
@@ -913,8 +858,10 @@ sub effective_type {
     $ext = lc $1 if $name =~ /\.([^.]+)$/;
     if ( defined $ext && exists $file_type_map{$ext} ) {
       $self->{'effective_type'} = $file_type_map{$ext};
+    } elsif ( exists $mime_type_map{$self->{'type'}} ) {
+      $self->{'effective_type'} = $mime_type_map{$self->{'type'}};
     } else {
-      $self->{'effective_type'} = canonical_type($self->{'type'});
+      $self->{'effective_type'} = $self->{'type'};
     }
   }
   return $self->{'effective_type'};
@@ -1060,12 +1007,12 @@ Delete the specified header (decoded and raw) from the Node information.
 sub delete_header {
   my($self, $hdr) = @_;
 
-  foreach ( grep(/^${hdr}$/i, keys %{$self->{'headers'}}) ) {
+  foreach ( grep(/^${hdr}$/io, keys %{$self->{'headers'}}) ) {
     delete $self->{'headers'}->{$_};
     delete $self->{'raw_headers'}->{$_};
   }
   
-  my @neworder = grep(!/^${hdr}$/i, @{$self->{'header_order'}});
+  my @neworder = grep(!/^${hdr}$/io, @{$self->{'header_order'}});
   $self->{'header_order'} = \@neworder;
 }
 
@@ -1188,8 +1135,6 @@ sub _decode_header {
       $decoded_result .=
         $encoding eq '' ? $sect->[0] : _normalize($sect->[0], $encoding, 0, 1);
     }
-    # a CR or LF decoded from an encoded word becomes a space
-    $decoded_result =~ s/[\015\012]+/ /g;
     $header_field_body = $decoded_result;
   }
 

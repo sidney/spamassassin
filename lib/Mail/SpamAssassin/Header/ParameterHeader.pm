@@ -20,9 +20,7 @@ use strict;
 use warnings FATAL => 'all';
 use Encode qw(find_encoding encode);
 
-use Mail::SpamAssassin::Constants qw(MAX_HEADER_VALUE_LENGTH);
 use Mail::SpamAssassin::Logger;
-use Mail::SpamAssassin::Util ();
 use Mail::SpamAssassin::Header;
 
 use parent qw(Mail::SpamAssassin::Header);
@@ -190,23 +188,14 @@ sub _process_rfc2231 {
     foreach (keys %{$params}) {
         next unless $_ =~ m/^(.*)\*$/;
         my $key = $1;
-        # a value longer than a header field's is not decoded: the time
-        # that takes grows with the square of the length
-        next unless defined $params->{$_}->[0] and
-            length($params->{$_}->[0]) <= MAX_HEADER_VALUE_LENGTH and
-            $params->{$_}->[0] =~ m/^$re_exvalue$/;
+        next unless defined $params->{$_}->[0] and $params->{$_}->[0] =~ m/^$re_exvalue$/;
         my ($charset, $value) = ($1, $2);
         $value =~ s/%([0-9A-Fa-f]{2})/pack('C', hex($1))/eg;
         if (length $charset && $charset !~ /^(?:us-ascii|utf-8)$/i) {
-            my $enc = Mail::SpamAssassin::Util::find_charset_encoding($charset);
+            my $enc = find_encoding($charset);
             if (defined $enc) {
-                # Convert to UTF-8 (Encode before 2.77 croaks on UTF-16 with no BOM)
-                my $converted = eval { $utf8->encode($enc->decode($value)) };
-                if (defined $converted) {
-                    $value = $converted;
-                } else {
-                    dbg("ParameterHeader: Cannot decode charset '$charset' in parameter '$key' value");
-                }
+                # Convert to UTF-8
+                $value = $utf8->encode($enc->decode($value));
             } else {
                 dbg("ParameterHeader: Unknown charset '$charset' in parameter '$key' value");
             }
