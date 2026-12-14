@@ -30,15 +30,11 @@ PDF with the pure-Perl L<Mail::SpamAssassin::PDF::Parser>, and exposes the
 extracted metadata (page, image and link counts, ratios, encryption flags,
 JavaScript/OpenAction flags, document details) to rules via the C<pdf2_*> eval
 rules and C<_PDF2*_> tags below.  URLs found inside the PDF are added to the
-URI detail list with type C<pdf>, also those found before an error ended the
-parse.
+URI detail list with type C<pdf>.
 
-Decoded PDF stream data and the text read from C<pdftotext> count against the
-message's C<handler_max_bytes> budget.  A PDF that decodes to more than is left
-of it is counted as a parse error.  An image that would go over it is not
-extracted.  Text is read up to what is left of the budget and up to 1,000,000
-bytes for all the PDFs of a message.  C<pdftotext> is stopped there.  The
-message then gets the C<PDF_TEXT_LIMIT_EXCEEDED> rule.
+Decoded PDF stream data counts against the message's C<handler_max_bytes>
+budget.  A PDF that decodes to more than is left of it is counted as a parse
+error, and an image that would go over it is not extracted.
 
 The C<pdf2_> prefix for tags and eval rules was chosen so as not to conflict with the
 PDFInfo plugin.
@@ -120,8 +116,7 @@ Retain at most N distinct URIs per PDF. Link annotations are read from every
 page, so a hostile PDF stuffed with links could otherwise flood the URI list
 and the URIBL lookups that follow. Additional links pointing at an
 already-seen URI do not count toward the limit, and the C<LinkCount> metric
-still counts every link. A message with a PDF that has more distinct URIs gets
-the C<URI_LIMIT_EXCEEDED> rule. Set to B<0> to disable the limit entirely.
+still counts every link. Set to B<0> to disable the limit entirely.
 
 =back
 
@@ -269,7 +264,6 @@ use warnings;
 use re 'taint';
 
 use Mail::SpamAssassin::Handler;
-use Mail::SpamAssassin::Constants qw(RULENAME_RE IS_RULENAME MAX_PDF_TEXT_LENGTH);
 use Mail::SpamAssassin::Logger qw(dbg info would_log);
 use Mail::SpamAssassin::Timeout;
 use Mail::SpamAssassin::Util qw(compile_regexp untaint_var untaint_file_path
@@ -279,8 +273,6 @@ use Mail::SpamAssassin::PDF::Context::Info;
 use Compress::Zlib qw(compress crc32);
 
 our @ISA = qw(Mail::SpamAssassin::Handler);
-
-my $RULENAME_RE = RULENAME_RE;
 
 use constant DEFAULT_PDFTOTEXT_PATH   => '';
 use constant DEFAULT_TEXT_MAX_PAGES   => 4;
@@ -405,7 +397,7 @@ sub set_config {
       code => sub {
         my ($self, $key, $value, $line) = @_;
 
-        if ($value !~ /^(${RULENAME_RE})\s+(.+)$/) {
+        if ($value !~ /^(\S+)\s+(.+)$/) {
           return $Mail::SpamAssassin::Conf::INVALID_VALUE;
         }
         my ($name, $pattern) = ($1, $2);
@@ -466,24 +458,11 @@ sub _extract_text {
   my $bin  = $self->_pdftotext($conf);
   return unless defined $bin;
 
-  # what is left of the byte budget and of the message's text limit
-  my $pdfinfo = $pms->{Handler}{PDF};
-  my $limit = $self->bytes_left($pms);
-  my $text_left = MAX_PDF_TEXT_LENGTH - ($pdfinfo->{text_bytes} || 0);
-  if ($text_left < $limit) {
-    $limit = $text_left;
-    $pms->{msg}->{pdf_text_truncated} = 1 if $limit <= 0;
-  }
-  if ($limit <= 0) {
-    log_dbg("byte budget or text limit used up, not extracting text");
-    return;
-  }
-
   my $pages = $conf->{pdf_text_max_pages};
   $pages = DEFAULT_TEXT_MAX_PAGES unless defined $pages;
   my $secs = $conf->{handler_time_limit} || 10;
 
-  my ($tmp_file, $err_file, $pid, $resp, $errno, $over);
+  my ($tmp_file, $err_file, $pid, $resp, $errno);
 
   Mail::SpamAssassin::PerMsgStatus::enter_helper_run_mode($pms);
 
@@ -515,15 +494,10 @@ sub _extract_text {
 
     my ($inbuf, $nread);
     $resp = '';
-    while ($nread = read(PDF_TOTEXT, $inbuf, 8192)) {
-      $resp .= $inbuf;
-      # a flag, since kill in a statement that reads $resp dies under -T
-      if (length($resp) > $limit) { $over = 1; last }
-    }
+    while ($nread = read(PDF_TOTEXT, $inbuf, 8192)) { $resp .= $inbuf }
     defined $nread or die "error reading from pipe: $!\n";
 
     $errno = 0;
-    kill('TERM', $pid) if $over;
     close PDF_TOTEXT or $errno = $!;
 
     if (proc_status_ok($?, $errno)) {
@@ -546,8 +520,6 @@ sub _extract_text {
   unlink($tmp_file) if defined $tmp_file;
   unlink($err_file) if defined $err_file;
 
-  $self->spend_bytes($pms, length($resp // ''));
-
   if ($err) {
     if ($err =~ /__brokenpipe__ignore__/) {
       log_dbg("pdftotext broken pipe, ignoring");
@@ -559,13 +531,6 @@ sub _extract_text {
     }
     return;
   }
-
-  if ($over) {
-    log_dbg("pdftotext output cut to $limit bytes");
-    substr($resp, $limit) = '';
-    $pms->{msg}->{pdf_text_truncated} = 1;
-  }
-  $pdfinfo->{text_bytes} += length($resp);
 
   return $resp;
 }
@@ -708,15 +673,6 @@ sub handle_pdf {
     $pdf->{context}->get_info();
   };
   $self->spend_bytes($pms, $pdf->bytes_decoded());
-
-  # Add URI's, also those found before an error ended the parse
-  foreach my $location ( keys %{ $pdf->{context}->get_info()->{uris} }) {
-    log_dbg("found URI: $location");
-    $pms->add_uri_detail_list($location, { pdf => 1 }, 'PDFInfo2');
-  }
-  # as when the message itself has too many URIs
-  $pms->{msg}->{uri_count_truncated} = 1 if $pdf->{context}->{uris_dropped};
-
   if ( !defined($info) ) {
     log_dbg($@);
     $pdfinfo->{errors}++;
@@ -727,6 +683,12 @@ sub handle_pdf {
   log_dbg("document is password protected: $name") if $info->{Protected};
   _set_tag($pms, 'PDF2NAME', $name);
   $pdfinfo->{totals}->{FileCount}++;
+
+  # Add URI's
+  foreach my $location ( keys %{ $info->{uris} }) {
+    log_dbg("found URI: $location");
+    $pms->add_uri_detail_list($location, { pdf => 1 }, 'PDFInfo2');
+  }
 
   # Extract text with pdftotext (skip password-protected PDFs, which can't be
   # read without the password).  The text is injected into the body via
@@ -852,9 +814,6 @@ sub finish_parsing_end {
 
   my $would_log = would_log('dbg');
 
-  # Rule names are handed to the generated code as data (@rule_names,
-  # indexed by $loopid) and never pasted into its source text.
-  my @rule_names;
   my $eval = <<'EOF';
 package Mail::SpamAssassin::Handler::PDF;
 
@@ -870,20 +829,13 @@ EOF
 
   my $loopid = 0;
   foreach my $name (keys %{$conf->{pdftext_rules}}) {
-    # defence in depth: only valid rule names, even though the name is
-    # passed to the generated code as data
-    if ($name !~ IS_RULENAME) {
-      dbg("pdfinfo2: skipping pdftext rule with invalid name: $name");
-      next;
-    }
     $loopid++;
-    $rule_names[$loopid] = $name;
     my $tflags = $conf->{tflags}->{$name} || '';
 
     my ($dbg_running_rule, $dbg_ran_rule) = ('', '');
     if ($would_log) {
-      $dbg_running_rule = qq(dbg("running rule \$rule_names[$loopid]"););
-      $dbg_ran_rule = qq(dbg(qq(ran rule \$rule_names[$loopid] ======> got hit "\$match")););
+      $dbg_running_rule = qq(dbg("running rule $name"););
+      $dbg_ran_rule = qq(dbg(qq(ran rule $name ======> got hit "\$match")););
     }
 
     my $ifwhile   = 'if';
@@ -904,13 +856,13 @@ EOF
 
     $eval .= <<"EOF";
     $dbg_running_rule
-    \$test_qr = \$pms->{conf}->{pdftext_rules}->{\$rule_names[$loopid]};
+    \$test_qr = \$pms->{conf}->{pdftext_rules}->{$name};
     $init_hits
     rule_$loopid: foreach my \$line (\@\$pdf_text) {
         $ifwhile ( \$line =~ /\$test_qr/$modifiers ) {
             my \$match = defined \${^MATCH} ? \${^MATCH} : '<negative match>';
             $dbg_ran_rule
-            \$pms->got_hit(\$rule_names[$loopid], 'PDFTEXT: ', 'ruletype' => 'body');
+            \$pms->got_hit('$name', 'PDFTEXT: ', 'ruletype' => 'body');
             $last
         }
     }

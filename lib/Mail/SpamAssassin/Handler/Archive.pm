@@ -29,7 +29,7 @@ A MIME-part handler that opens C<zip> and C<rar> archive attachments, extracts a
 bounded number of the files inside, and returns each as a child part.  The
 handler framework then re-dispatches every extracted file by its
 C<effective_type> (filename extension first), so an C<inner.js> reaches the
-script handler, an C<inner.html> reaches the HTML handler, an C<inner.pdf>
+JavaScript handler, an C<inner.html> reaches the HTML handler, an C<inner.pdf>
 the PDF handler, an image the image handler, and a nested archive comes back to
 this handler -- all bounded by the framework's depth, part-count and byte
 budgets.
@@ -37,7 +37,7 @@ budgets.
 The handler is intentionally thin: its main job is to make the archive's contents
 visible to the other handlers and to ordinary body rules.  It also provides one
 eval rule, C<check_archive_file_count>, for matching on the number of files an
-archive holds (see L</EVAL RULES>).
+archive declares (see L</EVAL RULES>).
 
 =head1 REQUIREMENTS
 
@@ -45,8 +45,8 @@ archive holds (see L</EVAL RULES>).
 
 =item zip
 
-Extraction uses L<Archive::Zip> 1.34 or later.  If it is not installed, the
-handler still loads (with a warning at startup) and skips zip archives.
+Extraction uses L<Archive::Zip>.  If it is not installed, the handler still
+loads (with a warning at startup) and skips zip archives.
 
 =item rar
 
@@ -66,9 +66,6 @@ extraction with a warning.
 
 Extract at most N files from each archive.  Bounds the work done downstream and
 is a countermeasure against archives that pack a very large number of entries.
-A zip archive with more than 10,000 zip headers is not opened.  An archive has
-two or three headers for each of its files.  The message then gets the
-C<ZIP_ENTRY_LIMIT_EXCEEDED> rule.
 
 =item archive_unrar_path /path/to/unrar
 
@@ -83,14 +80,12 @@ on the C<PATH>.
 
 =item check_archive_file_count(min[, max])
 
-Fires when any archive in the message has an entry count of at least C<min>
-(and, if C<max> is given and non-zero, at most C<max>).  The count is of the
-entries read from a zip archive's directory, or from C<unrar>'s member listing.
-The number that a zip archive declares is not used, since it need not be true.
-The count is independent of C<archive_max_files>: an archive that packs
-thousands of files but from which only four are extracted still reports its
-true size.  A zip archive that is not opened because it has too many headers
-counts as having more than 10,000 entries.  Useful for flagging archives that
+Fires when any archive in the message declares an entry count of at least C<min>
+(and, if C<max> is given and non-zero, at most C<max>).  The count is the
+archive's full declared total -- read from the zip End Of Central Directory
+record, or from C<unrar>'s member listing -- and is therefore independent of
+C<archive_max_files>: an archive that packs thousands of files but from which only
+four are extracted still reports its true size.  Useful for flagging archives that
 pack an implausible number of entries.
 
   body  ARC_MANY_FILES   eval:check_archive_file_count(100)
@@ -106,7 +101,6 @@ use strict;
 use warnings;
 use re 'taint';
 
-use Mail::SpamAssassin::Constants qw(MAX_ZIP_HEADERS);
 use Mail::SpamAssassin::Handler;
 use Mail::SpamAssassin::Logger qw(dbg would_log);
 use Mail::SpamAssassin::Timeout;
@@ -121,12 +115,10 @@ our @ISA = qw(Mail::SpamAssassin::Handler);
 # default and the per-call-site fallback below.
 use constant DEFAULT_MAX_FILES => 2;
 
-# a rar member name with these characters (see
-# Mail::SpamAssassin::Util::helper_app_pipe_open), or starting with @, which
-# unrar reads as a list file, or with *, which unrar reads as a file mask, is
-# not passed to unrar
+# a rar member name with these characters is not passed to unrar: see
+# Mail::SpamAssassin::Util::helper_app_pipe_open
 use constant UNSAFE_MEMBER_NAME =>
-  am_running_on_windows() ? qr/^\@|["*&|<>^%!\x00-\x1f]/ : qr/^\@|["*]/;
+  am_running_on_windows() ? qr/["&|<>^%!\x00-\x1f]/ : qr/"/;
 
 sub log_dbg  { Mail::SpamAssassin::Logger::dbg ("archive: @_"); }
 sub log_warn { Mail::SpamAssassin::Logger::log_message('warn', "archive: @_"); }
@@ -145,8 +137,8 @@ sub new {
   $self->register_handler('application/vnd.rar', 'handle_rar');
 
   # check_archive_file_count(min[,max]) fires when any archive in the message
-  # has an entry count in [min,max].  The count is of the entries read
-  # (directory for zip, member list for rar), independent of how
+  # declares an entry count in [min,max].  The count is the archive's full
+  # declared total (EOCD record for zip, member list for rar), independent of how
   # many files archive_max_files actually extracts -- so it sees the true size of
   # an archive that packs far more entries than we open.
   $self->register_eval_rule('check_archive_file_count',
@@ -155,7 +147,7 @@ sub new {
   # Warn once at startup if the zip backend is unavailable, so zip archives are
   # knowingly skipped rather than silently ignored.
   if (!Mail::SpamAssassin::Util::Zip::HAS_ARCHIVE_ZIP) {
-    log_warn("zip archives not supported, required module Archive::Zip 1.34 or later not available");
+    log_warn("zip archives not supported, required module Archive::Zip missing");
   }
   # unrar is resolved lazily in handle_rar (like pdftotext in Handler::PDF).
 
@@ -201,13 +193,53 @@ sub _basename {
   return $name;
 }
 
-# Record an archive's entry count for check_archive_file_count.  One
+# _zip_entry_count(\$data): return the number of files a zip declares, WITHOUT
+# decompressing anything, by reading the End Of Central Directory (EOCD) record.
+# The EOCD sits at the tail of the file: a 22-byte fixed record (signature
+# PK\x05\x06) optionally followed by an archive comment of up to 65535 bytes, so
+# it begins within the last 22+65535 bytes.  Its "total number of central
+# directory records" is a 2-byte little-endian field at offset +10.
+#
+# When that field is 0xFFFF the real count lives in the ZIP64 EOCD record
+# (signature PK\x06\x06), whose "total entries" is an 8-byte little-endian field
+# at offset +32; we read that when present.  Returns undef if no EOCD is found
+# (truncated or non-zip data).
+sub _zip_entry_count {
+  my ($dataref) = @_;
+  my $len = defined $$dataref ? length $$dataref : 0;
+  return if $len < 22;
+
+  # Search backwards for the EOCD signature within the comment window.  Scanning
+  # a bounded tail (not the whole file) keeps this cheap on large archives.
+  my $window = $len < 22 + 0xFFFF ? $len : 22 + 0xFFFF;
+  my $tail   = substr($$dataref, $len - $window);
+  my $pos    = rindex($tail, "PK\x05\x06");
+  return if $pos < 0;
+  return if $pos + 12 > length $tail;   # not enough bytes for the count field
+
+  my $count = unpack('v', substr($tail, $pos + 10, 2));
+
+  # 0xFFFF in the classic EOCD means "see the ZIP64 EOCD for the real count".
+  if ($count == 0xFFFF) {
+    my $z64 = rindex($tail, "PK\x06\x06");
+    if ($z64 >= 0 && $z64 + 40 <= length $tail) {
+      # 8-byte total-entries field; we only trust the low 32 bits (any archive
+      # with >4G entries is pathological and the value is signal enough as-is).
+      my ($lo, $hi) = unpack('VV', substr($tail, $z64 + 32, 8));
+      $count = $hi ? 0xFFFFFFFF : $lo;
+    }
+  }
+
+  return $count;
+}
+
+# Record an archive's declared entry count for check_archive_file_count.  One
 # entry per archive part in the message (a message may carry several).
 sub _record_file_count {
   my ($self, $pms, $count) = @_;
   return unless defined $count;
   push @{ $pms->{Handler}{Archive}{file_counts} }, $count;
-  log_dbg("archive has $count entries");
+  log_dbg("archive declares $count entries");
 }
 
 # handle_zip($node, $pms): extract up to archive_max_files files from a zip
@@ -226,29 +258,20 @@ sub handle_zip {
   my $conf = $pms->{conf} || $self->{main}->{conf};
   my $max  = $conf->{archive_max_files} // DEFAULT_MAX_FILES;
 
-  if (Mail::SpamAssassin::Util::Zip::header_count(\$data, MAX_ZIP_HEADERS + 1)
-        > MAX_ZIP_HEADERS) {
-    log_dbg("zip has more than ".MAX_ZIP_HEADERS." headers, not opened");
-    $pms->{msg}->{zip_entry_limit_exceeded} = 1;
-    $self->_record_file_count($pms, MAX_ZIP_HEADERS + 1);
-    return [];
-  }
+  # Record the archive's full declared entry count (from the EOCD record) before
+  # extracting, so check_archive_file_count sees the true total even though we
+  # only open the first archive_max_files members below.
+  $self->_record_file_count($pms, _zip_entry_count(\$data));
 
-  my $zip = Mail::SpamAssassin::Util::Zip::open_zip(\$data, MAX_ZIP_HEADERS);
+  my $zip = Mail::SpamAssassin::Util::Zip::open_zip(\$data);
   if (!$zip) {
     log_dbg("failed to open zip");
     return [];
   }
 
-  # Record the number of entries that were read, whatever number the archive
-  # declares, so check_archive_file_count sees the true total even though we
-  # only open the first archive_max_files members below.
-  my @members = $zip->members();
-  $self->_record_file_count($pms, scalar @members);
-
   my @parts;
   my $pending = 0;    # size of @parts, counted by the framework on return
-  foreach my $member (@members) {
+  foreach my $member ($zip->members()) {
     last if @parts >= $max;
 
     # Skip directory entries (the framework would just see an empty part).
@@ -319,10 +342,6 @@ sub handle_rar {
   my @unsafe = grep { $_ =~ UNSAFE_MEMBER_NAME } @members;
   log_dbg("rar members skipped, unsafe for the command line: @unsafe") if @unsafe;
   @members = grep { $_ !~ UNSAFE_MEMBER_NAME } @members;
-  # one unrar p prints every member with a name, matched regardless of case
-  # on Windows, so ask for each name once
-  my %seen;
-  @members = grep { !$seen{am_running_on_windows() ? lc($_) : $_}++ } @members;
   splice(@members, $max) if @members > $max;
 
   my @parts;
@@ -432,16 +451,12 @@ sub _unrar_list {
 
 # Extract one member to stdout: `unrar p -inul -p- <archive> <member>` prints the
 # file's bytes with no UI noise and never prompts for a password (so
-# password-protected members simply fail and are skipped).  RARLAB's unrar
-# prints only the first member with the name unless given a -r switch, and -r-
-# lifts that without searching for other archives; unrar-free prints them all.
-# Returns the bytes, or undef on failure or if they exceed $limit, and the
-# number of bytes read.
+# password-protected members simply fail and are skipped).  Returns the bytes, or
+# undef on failure or if they exceed $limit, and the number of bytes read.
 sub _unrar_extract {
   my ($self, $pms, $bin, $arc_file, $member, $limit) = @_;
-  my @all = $self->{unrar_kind} eq 'rarlab' ? ('-r-') : ();
   my ($out, $produced) = $self->_run_unrar($pms, $limit, $bin, 'p', '-inul',
-                                           '-p-', @all, '--', $arc_file, $member);
+                                           '-p-', '--', $arc_file, $member);
   return (undef, $produced) if !defined $out || $produced > $limit;
   return ($out, $produced);
 }
@@ -479,17 +494,16 @@ sub _run_unrar {
     $pid or die "$!\n";
 
     binmode ARCHIVE_UNRAR;
-    my ($inbuf, $nread, $over);
+    my ($inbuf, $nread);
     $resp = '';
     while ($nread = read(ARCHIVE_UNRAR, $inbuf, 8192)) {
       $resp .= $inbuf;
-      # a flag, since kill in a statement that reads $resp dies under -T
-      if (defined $limit && length($resp) > $limit) { $over = 1; last }
+      last if defined $limit && length($resp) > $limit;
     }
     defined $nread or die "error reading from pipe: $!\n";
 
     $errno = 0;
-    kill('TERM', $pid) if $over;
+    kill('TERM', $pid) if defined $limit && length($resp) > $limit;
     close ARCHIVE_UNRAR or $errno = $!;
 
     if (proc_status_ok($?, $errno)) {
@@ -502,7 +516,7 @@ sub _run_unrar {
   # Reap a stale child if the timer fired mid-run.
   if (defined(fileno(*ARCHIVE_UNRAR))) {
     if ($pid) {
-      kill('KILL', $pid) and log_dbg("killed stale unrar [$pid]");
+      kill('TERM', $pid) and log_dbg("killed stale unrar [$pid]");
     }
     close ARCHIVE_UNRAR or 1;
   }
@@ -527,7 +541,7 @@ sub _run_unrar {
 }
 
 # check_archive_file_count($pms, $min, $max): fire when any archive in the message
-# has an entry count of at least $min (and, if $max is given and non-zero, at
+# declares an entry count of at least $min (and, if $max is given and non-zero, at
 # most $max).  Reads the per-archive counts recorded by handle_zip / handle_rar.
 #
 # Registered as a body eval, so the harness calls it as

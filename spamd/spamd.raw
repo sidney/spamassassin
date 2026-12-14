@@ -129,8 +129,7 @@ BEGIN {
       $peer_addr or return;
       my $peer_hostname;
       if ($sock->UNIVERSAL::can('peerhostname')) {
-        # provided by IO::Socket::IP, which dies when the lookup fails
-        $peer_hostname = eval { $sock->peerhostname };
+        $peer_hostname = $sock->peerhostname;  # provided by IO::Socket::IP
       } else {
         my($err, $host) = Socket::getnameinfo($sock->peername,
                                               &NI_NAMEREQD, &NIx_NOSERV);
@@ -314,7 +313,7 @@ sub print_version {
   printf("SpamAssassin Server version %s\n", Mail::SpamAssassin::Version());
   printf("  running on Perl %s\n",
          join(".", map( int($_||0), ($] =~ /(\d)\.(\d{3})(\d{3})?/) )));
-  eval { require IO::Socket::SSL; IO::Socket::SSL->VERSION(1.994); };
+  eval { require IO::Socket::SSL; };
   printf("  with SSL support (%s %s)\n", "IO::Socket::SSL", $IO::Socket::SSL::VERSION) unless ($@);
   eval { require Compress::Zlib; };
   printf("  with zlib support (%s %s)\n", "Compress::Zlib", $Compress::Zlib::VERSION) unless ($@);
@@ -1122,9 +1121,9 @@ sub server_sock_setup_inet {
                              && IO::Socket::IP->VERSION >= 0.09;
     if ($ssl) {
       if (!$have_ssl_module) {
-	eval { require IO::Socket::SSL; IO::Socket::SSL->VERSION(1.994); }
+	eval { require IO::Socket::SSL; }
 	or die "spamd: SSL encryption requested, ".
-	    "but IO::Socket::SSL 1.994 or later is unavailable ($@)\n";
+	    "but IO::Socket::SSL is unavailable ($@)\n";
 	$have_ssl_module = 1;
       }
       %sockopt = (%sockopt, (
@@ -1449,7 +1448,7 @@ sub spawn {
       # use the POSIX functions to hide the platform specific workarounds 
       dbg("spamd: Privilege de-escalation from user $< and groups $(\n");
       my $togids = "$ugid ".get_user_groups($uuid);
-      if (!gids_match($(, $togids) || !gids_match($), $togids)) {
+      if ($( ne $togids || $) ne $togids) {
         $! = 0; POSIX::setgid($ugid);  # set effective and real gid
         if ($!) { warn("spamd: POSIX::setgid $ugid failed: $!\n"); }
         $! = 0; $( = $ugid;
@@ -1526,9 +1525,8 @@ sub spawn {
 
       # if we changed UID during processing, change back!
       if ($setuid_to_user && ($> != $<) && ($> != ($< - 2**32))) {
-        $> = $<;           # change eUID
-        my $rgid = POSIX::getgid(); # works around Perl 5.16 taint mode bug getting $(
-        $) = "$rgid $rgid"; # change eGID and groups
+        $) = "$( $(";    # change eGID
+        $> = $<;         # change eUID
 
         # check again; ensure the change happened
         if ($> != $< && ($> != ( $< - 2**32))) {
@@ -1678,8 +1676,7 @@ sub accept_a_conn {
   }
 
   # Bah!
-  if ( !$client ||
-       (!$client->isa('IO::Socket::UNIX') && !defined $client->connected()) ) {
+  if ( !$client  || !defined $client->connected() ) {
 
     # this can happen when interrupted by SIGCHLD on Solaris,
     # perl 5.8.0, and some other platforms with -m.
@@ -1711,18 +1708,6 @@ sub accept_a_conn {
     info("spamd: got connection over %s", $socket_info->{path});
   }
   else {
-    # test --allowed-ips before peer_info_from_socket looks up the host
-    # name, which can take as long as the resolver's timeout
-    my $addr = $client->peerhost;
-    $addr or die 'failed to obtain port and ip from socket';
-    if (!ip_is_allowed($addr)) {
-      warn(sprintf("spamd: unauthorized connection from [%s]:%s to port %d, fd %d",
-                   $addr, $client->peerport, $client->sockport,
-                   $socket_info->{fd}));
-      $client->close;
-      return 0;
-    }
-
     ($remote_port, $remote_hostaddr, $remote_hostname, $local_port) =
       peer_info_from_socket($client);
     $remote_hostaddr or die 'failed to obtain port and ip from socket';
@@ -1730,6 +1715,11 @@ sub accept_a_conn {
     my $peer = sprintf("%s [%s]:%s to port %d, fd %d",
                        $remote_hostname, $remote_hostaddr, $remote_port,
                        $local_port, $socket_info->{fd});
+    if (!ip_is_allowed($remote_hostaddr)) {
+      warn("spamd: unauthorized connection from $peer");
+      $client->close;
+      return 0;
+    }
 
     my $ssl_info = '';
     if ($client->isa('IO::Socket::SSL')) {
@@ -1806,13 +1796,12 @@ sub accept_a_conn {
   if (/(PROCESS|CHECK|SYMBOLS|REPORT|HEADERS|REPORT_IFSPAM) SPAMC\/(.*)/) {
     my $method = $1;
     my $version = $2;
-    my %objs;
     eval {
       Mail::SpamAssassin::Util::trap_sigalrm_fully(sub {
                           die "child processing timeout";
                         });
       alarm $timeout_child if ($timeout_child);
-      check(\%objs, $method, $version, $start, $remote_hostname, $remote_hostaddr);
+      check($method, $version, $start, $remote_hostname, $remote_hostaddr);
     };
     alarm 0;
 
@@ -1822,8 +1811,6 @@ sub accept_a_conn {
       } else {
 	warn "spamd: $@";
       }
-      # the die skipped the finish() calls at the end of check()
-      $_->finish() for grep { defined } @objs{qw(status mail)};
       $client->close();
       return 0;
     }
@@ -1832,13 +1819,12 @@ sub accept_a_conn {
   elsif (/(TELL) SPAMC\/(.*)/) {
     my $method = $1;
     my $version = $2;
-    my %objs;
     eval {
       Mail::SpamAssassin::Util::trap_sigalrm_fully(sub {
 						     die "child processing timeout";
 						   });
       alarm $timeout_child if ($timeout_child);
-      dotell(\%objs, $method, $version, $start, $remote_hostname, $remote_hostaddr);
+      dotell($method, $version, $start, $remote_hostname, $remote_hostaddr);
     };
     alarm 0;
 
@@ -1848,8 +1834,6 @@ sub accept_a_conn {
       } else {
 	warn "spamd: $@";
       }
-      # the die skipped the finish() call at the end of dotell()
-      $objs{mail}->finish() if $objs{mail};
       $client->close();
       return 0;
     }
@@ -1867,32 +1851,14 @@ sub accept_a_conn {
       # in that case.
       info("spamd: skipped large message in %3.1f seconds", time - $start);
     }
-    # the headers of a protocol 1.5 request are read under the socket timeout
-    eval {
-      Mail::SpamAssassin::Util::trap_sigalrm_fully(sub {
-                          die "tcp timeout";
-                        });
-      alarm $timeout_tcp if ($timeout_tcp);
-      doskip_or_ping($method, $version,
-                     $start, $remote_hostname, $remote_hostaddr);
-    };
-    alarm 0;
-
-    if ($@) {
-      if ($@ =~ /tcp timeout/) {
-        service_timeout("($timeout_tcp second socket timeout reading input from client)");
-      } else {
-        warn "spamd: $@";
-      }
-      $client->close;
-      return 0;
-    }
+    doskip_or_ping($method, $version,
+                   $start, $remote_hostname, $remote_hostaddr);
   }
 
   # If it was none of the above, then we don't know what it was.
 
   else {
-    protocol_error(substr($_, 0, 256));  # echo and log at most 256 bytes
+    protocol_error($_);
   }
 
   # Close out our connection to the client ...
@@ -1918,7 +1884,7 @@ sub handle_setuid_to_user {
     my ($name, $pwd, $uid, $gid, $quota, $comment, $gcos, $dir, $etc) =
         getpwnam($opt{'default-user'});
   
-    $) = "$gid ".get_user_groups($uid); # eGID and groups
+    $) = (get_user_groups($uid));       # eGID
     $> = $uid;                          # eUID
     if (!defined($uid) || ($> != $uid and $> != ($uid - 2**32))) {
       die("spamd: setuid to $opt{'default-user'} failed");
@@ -2044,7 +2010,7 @@ sub parse_msgids {
 }
 
 sub check {
-  my ( $objs, $method, $version, $start_time, $remote_hostname, $remote_hostaddr ) = @_;
+  my ( $method, $version, $start_time, $remote_hostname, $remote_hostaddr ) = @_;
   local ($_);
   my $expected_length;
   my $compress_zlib;
@@ -2075,7 +2041,6 @@ sub check {
   my ($mail, $actual_length) = parse_body($client, $expected_length,
                                           $compress_zlib, $start_time);
   return 0 unless defined($mail);       # error
-  $objs->{mail} = $mail;                # for the caller after a die
 
   if ($compress_zlib) {
     $expected_length = $actual_length;  # previously it was the gzipped length
@@ -2104,7 +2069,6 @@ sub check {
   # Go ahead and check the message
   $spamtest->init(1);
   my $status = Mail::SpamAssassin::PerMsgStatus->new($spamtest, $mail);
-  $objs->{status} = $status;
   $status->check();
 
   my $msg_score     =  &Mail::SpamAssassin::Util::get_tag_value_for_score($status->get_score, $status->get_required_score, $status->is_spam);
@@ -2256,7 +2220,7 @@ sub check {
 }
 
 sub dotell {
-  my ($objs, $method, $version, $start_time, $remote_hostname, $remote_hostaddr) = @_;
+  my ($method, $version, $start_time, $remote_hostname, $remote_hostaddr) = @_;
   local ($_);
 
   my $hdrs = {};
@@ -2309,7 +2273,6 @@ sub dotell {
     parse_body($client, $expected_length, $compress_zlib, $start_time);
 
   return 0 unless defined($mail);       # error
-  $objs->{mail} = $mail;                # for the caller after a die
 
   if ($compress_zlib) {
     $expected_length = $actual_length;  # previously it was the gzipped length
@@ -2318,7 +2281,7 @@ sub dotell {
   if ( $mail->get_header("X-Spam-Checker-Version") ) {
     my $new_mail = $spamtest->parse($spamtest->remove_spamassassin_markup($mail), 1);
     $mail->finish();
-    $mail = $objs->{mail} = $new_mail;
+    $mail = $new_mail;
   }
 
   # attempt to fetch the message ids
@@ -2420,19 +2383,9 @@ sub doskip_or_ping {
 
 ###########################################################################
 
-# a request with no user of its own gets the state spamd started with
-sub handle_default_user {
-  return unless $copy_config_p;
-  $spamtest->signal_user_changed(
-    { map { $_ => $msa_backup{$_} } 'username', 'user_dir', 'userstate_dir' } );
-}
-
 sub do_user_handling {
   if ($setuid_to_user && $> == 0) {
     handle_setuid_to_user();
-  }
-  elsif (!defined($current_user) && !$opt{'sql-config'} && !$opt{'ldap-config'}) {
-    handle_default_user();
   }
 
   if ( $opt{'sql-config'} && !defined($current_user) ) {
@@ -2675,7 +2628,7 @@ sub seteuid_to_user {
       die "spamd: seteuid_to_user (getpwnam) unable to find user: '$suidto'\n";
   }
 
-  $) = "$gid ".get_user_groups($uid); # change eGID and groups
+  $) = (get_user_groups($uid));     # change eGID
   $> = $uid;                        # change eUID
   if ( !defined($uid) || ( $> != $uid and $> != ( $uid - 2**32 ) ) ) {
     # make it fatal to avoid security breaches
@@ -2687,27 +2640,14 @@ sub restore_euid {
   return if (am_running_on_windows());
   
   if (($> != $<) && ($> != ($< - 2**32))) {
-    $> = $<;           # change eUID
-    my $rgid = POSIX::getgid(); # works around Perl 5.16 taint mode bug getting $(
-    $) = "$rgid $rgid"; # change eGID and groups
+    $) = "$( $(";    # change eGID
+    $> = $<;         # change eUID
     # check again; ensure the change happened
     if ($> != $< && ($> != ( $< - 2**32))) {
       # make it fatal to avoid security breaches
       die("spamd: return setuid failed");
     }
   }
-}
-
-# true if a gid list like $( or $) has the wanted first gid and the wanted
-# groups; the OS decides the order of the groups
-sub gids_match {
-  my ($have, $want) = @_;
-  my ($have_gid, @have) = split(' ', $have);
-  my ($want_gid, @want) = split(' ', $want);
-  return 0 if $have_gid != $want_gid;
-  my %have = map { $_ => 1 } $have_gid, @have;
-  my %want = map { $_ => 1 } $want_gid, @want;
-  return join(' ', sort keys %have) eq join(' ', sort keys %want);
 }
 
 sub handle_user_setuid_basic {
@@ -2731,12 +2671,11 @@ sub handle_user_setuid_basic {
       # services are down?  let's break out here to allow them to get
       # 'defaults' when we are not running paranoid
       info($errmsg);
-      handle_default_user() unless $setuid_to_user;
       return 0;
   }
 
   if ($setuid_to_user) {
-    $) = "$gid ".get_user_groups($uid); # change eGID and groups
+    $) = (get_user_groups($uid));     # change eGID
     $> = $uid;                        # change eUID
     if ( !defined($uid) || ( $> != $uid and $> != ( $uid - 2**32 ) ) ) {
       # make it fatal to avoid security breaches
@@ -2783,7 +2722,6 @@ sub handle_user_setuid_basic {
         # services are down?  let's break out here to allow them to get
         # 'defaults' when we are not running paranoid
         info($errmsg);
-        handle_default_user();
         return 0;
     }
   }
@@ -2989,7 +2927,7 @@ sub handle_user_setuid_with_sql {
   }
 
   if ($setuid_to_user) {
-    $) = "$gid ".get_user_groups($uid); # change eGID and groups
+    $) = (get_user_groups($uid));     # change eGID
     $> = $uid;                        # change eUID
     if (!defined($uid) || ($> != $uid and $> != ($uid - 2**32))) {
       # make it fatal to avoid security breaches
@@ -3034,7 +2972,7 @@ sub handle_user_setuid_with_ldap {
   }
 
   if ($setuid_to_user) {
-    $) = "$gid ".get_user_groups($uid); # change eGID and groups
+    $) = (get_user_groups($uid));    # change eGID
     $> = $uid;           # change eUID
     if (!defined($uid) || ($> != $uid and $> != ($uid - 2**32))) {
       # make it fatal to avoid security breaches
@@ -3353,7 +3291,7 @@ sub preload_modules_with_tmp_homedir {
 }
 
 # Keep calling syswrite until the entire buffer is written out
-# Retry if EAGAIN/EWOULDBLOCK/EINTR; a partial write is progress, not a retry
+# Retry if EAGAIN/EWOULDBLOCK or when partial buffer is written
 # Limit the number of retries to keep the execution time bounded
 sub syswrite_full_buffer {
   my ($sock, $buf, $numretries) = @_;
@@ -3361,38 +3299,30 @@ sub syswrite_full_buffer {
   my $length = length($buf);
   my $written = 0;
   my $try = 0;
-  my $err;
 
   while (($try < $numretries) && ($length > $written)) {
       my $nbytes = syswrite($sock, $buf, $length - $written, $written);
       if (!defined $nbytes) {
 	  unless ((exists &Errno::EAGAIN && $! == &Errno::EAGAIN)
-		  || (exists &Errno::EWOULDBLOCK && $! == &Errno::EWOULDBLOCK)
-		  || (exists &Errno::EINTR && $! == &Errno::EINTR))
+		  || (exists &Errno::EWOULDBLOCK && $! == &Errno::EWOULDBLOCK))
 	  {
 	      # an error that wasn't non-blocking I/O-related.  that's serious
-	      $err = "$!";
-	      last;
+	      return;
 	  }
 	  # errcode says to try again
-	  $try++;
       }
       else {
 
 	  if ($nbytes == 0) {
-	      last;  # stop if no error but nothing was written
+	      return $written;  # return early if no error but nothing was written
 	  }
 
 	  $written += $nbytes;
       }
+      $try++;
   }
 
-  if ($written < $length) {
-      warn "spamd: reply not sent in full, $written of $length bytes written" .
-	   (defined $err ? ": $err" : "") . "\n";
-      return if defined $err;
-  }
-  return $written;
+  return $written;      # it's complete, we can return
 }
 
 sub map_server_sockets {
@@ -3974,18 +3904,16 @@ equal load and no scaling takes place.
 
 =item B<--timeout-tcp>=I<number>
 
-This option specifies the number of seconds to wait for the request line
-from a client (spamc) before closing the connection. The headers of a PING
-or SKIP request are read under the same timeout.  The minimum value is C<1>,
+This option specifies the number of seconds to wait for headers from a
+client (spamc) before closing the connection.  The minimum value is C<1>, 
 the default value is C<30>, and a value of C<0> will disable socket
 timeouts completely.
 
 =item B<--timeout-child>=I<number>
 
 This option specifies the number of seconds to wait for a spamd child to
-read the rest of a request and process or check a message.  The minimum
-value is C<1>, the default value is C<300>, and a value of C<0> will
-disable child timeouts completely.
+process or check a message.  The minimum value is C<1>, the default 
+value is C<300>, and a value of C<0> will disable child timeouts completely.
 
 =item B<-H> I<directory>, B<--helper-home-dir>=I<directory>
 
@@ -3998,7 +3926,7 @@ home directory instead.
 =item B<--ssl>
 
 Accept only SSL connections on the associated port.
-The B<IO::Socket::SSL> perl module, version 1.994 or later, must be installed.
+The B<IO::Socket::SSL> perl module must be installed.
 
 When used without B<-i> / B<--listen> and without B<--ssl-port>, the single
 default listener (B<--port>) is converted to SSL.  When used together with

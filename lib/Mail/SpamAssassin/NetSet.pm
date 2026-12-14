@@ -207,7 +207,7 @@ sub add_cidr {
     # reasons to keep it for linting purposes, though, so don't start skipping
     # it until we have over 200 nets in our list
     if (scalar @{$self->{nets}} < 200) {
-      next if ($self->_nets_contains_network($ip4, $ip6, $exclude, 0, $cidr_orig, 1));
+      next if ($self->is_net_declared($ip4, $ip6, $exclude, 0));
     }
 
     # note: it appears a NetAddr::IP object takes up about 279 bytes
@@ -316,11 +316,8 @@ sub contains_ip {
     my $t0 = time;
     my ($ip4, $ip6);
     if ($ip =~ /^\d+\./) {
-      my $ipv4 = $ip;
-      $ipv4 = sprintf('%d.%d.%d.%d', $1,$2,$3,$4)  # strip leading zeroes
-        if $ip =~ /^(\d+)\.(\d+)\.(\d+)\.(\d+)\z/;
-      $ip4 = NetAddr::IP->new($ipv4);
-      $ip6 = $self->_convert_ipv4_cidr_to_ipv6($ipv4);
+      $ip4 = NetAddr::IP->new($ip);
+      $ip6 = $self->_convert_ipv4_cidr_to_ipv6($ip);
     } else {
       $ip6 = NetAddr::IP->new($ip);
     }

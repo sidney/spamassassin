@@ -3,9 +3,6 @@ use strict;
 use warnings FATAL => 'all';
 use Carp;
 
-# Most elements read for one array, or keys and values for one dictionary
-my $MAX_ELEMENTS = 1000000;
-
 =head1 NAME
 
 Mail::SpamAssassin::PDF::Core - Core PDF parsing functions
@@ -234,8 +231,7 @@ sub get_token {
                 if (defined($ch2) && $ch2 eq $ch) {
                     return $ch . $ch2;
                 } else {
-                    # at the end of the data nothing was read to step back over
-                    seek($fh, -1, 1) if defined($ch2);
+                    seek($fh, -1, 1);
                     return $ch;
                 }
             }
@@ -332,7 +328,7 @@ sub get_line {
                 $line .= $ch2;
                 last;
             } else {
-                seek($fh, -1, 1) if defined($ch2);
+                seek($fh, -1, 1);
                 return $line;
             }
         }
@@ -497,13 +493,7 @@ sub _get_string {
             croak "Unterminated string at offset ".tell($fh);
         }
         if ($esc) {
-            if ( $ch eq "\n" || $ch eq "\r" ) {
-                # a backslash at the end of a line joins the lines
-                if ( $ch eq "\r" ) {
-                    my $next = getc($fh);
-                    seek($fh, -1, 1) if defined($next) && $next ne "\n";
-                }
-            } elsif ( defined($specials{$ch}) ) {
+            if ( defined($specials{$ch}) ) {
                 $str .= $specials{$ch};
             } elsif ($ch =~ /[0-7]/) {
                 my $oct = $ch;
@@ -519,7 +509,7 @@ sub _get_string {
                 } else {
                     seek($fh, -1, 1);
                 }
-                $str .= chr(oct($oct) & 0xFF);
+                $str .= chr(oct($oct));
             } else {
                 $str .= $ch;
             }
@@ -584,7 +574,6 @@ sub _get_array {
         local $_ = $self->get_primitive();
         croak "Unexpected end of file" unless defined($_);
         last if $_ eq ']';
-        croak "Array too long" if @array >= $MAX_ELEMENTS;
         push(@array,$_);
     }
 
@@ -600,7 +589,6 @@ sub _get_dict {
         local $_ = $self->get_primitive();
         croak "Unexpected end of file" unless defined($_);
         last if $_ eq '>>';
-        croak "Dictionary too long" if @array >= $MAX_ELEMENTS;
         push(@array,$_);
     }
 

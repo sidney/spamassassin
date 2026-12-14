@@ -66,7 +66,7 @@ encrypted documents.
 
 =head1 REQUIREMENT
 
-This plugin requires the Archive::Zip perl module, version 1.34 or later.
+This plugin requires the Archive::Zip perl module.
 
 =head1 USER PREFERENCES
 
@@ -81,7 +81,6 @@ use strict;
 use warnings;
 
 use Mail::SpamAssassin::Plugin;
-use Mail::SpamAssassin::Constants qw(MAX_ZIP_HEADERS);
 use Mail::SpamAssassin::Util qw(compile_regexp);
 use Mail::SpamAssassin::Util::Zip;
 
@@ -144,7 +143,7 @@ sub new {
   $self->register_method_priority ("parsed_metadata", -1);
 
   if (!Mail::SpamAssassin::Util::Zip::HAS_ARCHIVE_ZIP) {
-    warn "OLEVBMacro: check_zip not supported, required module Archive::Zip 1.34 or later not available\n";
+    warn "OLEVBMacro: check_zip not supported, required module Archive::Zip missing\n";
   }
 
   return $self;
@@ -783,7 +782,7 @@ sub _zip_member_contents {
 sub _open_zip_handle {
   my ($data) = @_;
 
-  my $zip = Mail::SpamAssassin::Util::Zip::open_zip(\$data, MAX_ZIP_HEADERS);
+  my $zip = Mail::SpamAssassin::Util::Zip::open_zip(\$data);
   # as we cannot read it its not a zip (or too big/corrupted)
   # so skip processing.
   dbg("cannot read zipfile") unless defined $zip;
@@ -866,10 +865,8 @@ sub _check_macrotype_doc {
     my @relations = split(/Relationship\s/, $data);
     $is_doc = 1 if @relations;
     foreach my $rl (@relations) {
-      # as /Target=\"([^"]*)\".*?TargetMode=\"External\"/is, in linear time:
-      # only the first Target can be followed by TargetMode="External"
-      my $uri = $rl =~ /Target=\"([^"]*)\"/gi ? $1 : undef;
-      if (defined $uri && $rl =~ /TargetMode=\"External\"/gi) {
+      if ($rl =~ /Target=\"([^"]*)\".*?TargetMode=\"External\"/is) {
+        my $uri = $1;
         dbg("Found target uri: $uri");
         if ($uri =~ /(?:$mhtml_marker1|$mhtml_marker2)/i) {
           if (keys %{$pms->{olemacro_mhtml_uri}} < 5) {
