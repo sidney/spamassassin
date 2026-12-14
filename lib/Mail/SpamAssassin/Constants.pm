@@ -44,7 +44,11 @@ BEGIN {
 	MBX_SEPARATOR
 	MAX_BODY_LINE_LENGTH MAX_HEADER_KEY_LENGTH MAX_HEADER_VALUE_LENGTH
 	MAX_HEADER_LENGTH ARITH_EXPRESSION_LEXER AI_TIME_UNKNOWN
-	CHARSETS_LIKELY_TO_FP_AS_CAPS MAX_URI_LENGTH MAX_URI_COUNT RULENAME_RE IS_RULENAME
+	CHARSETS_LIKELY_TO_FP_AS_CAPS MAX_URI_LENGTH MAX_URI_COUNT MAX_URI_NESTING
+	MAX_PDF_TEXT_LENGTH MAX_ZIP_HEADERS
+	MAX_URIDNSBL_NS_RECORDS MAX_URIDNSBL_ADDRESSES MAX_ASKDNS_TAG_VALUES
+	MAX_ADSP_DOMAINS
+	RULENAME_RE IS_RULENAME
 	META_RULES_MATCHING_RE
   );
 
@@ -386,6 +390,30 @@ use constant MAX_URI_LENGTH => 8192;
 # maximum number of distinct URIs collected per HTML part and per message;
 # every URI is canonicalized and run through all uri rules and plugins
 use constant MAX_URI_COUNT => 2000;
+
+# maximum levels of URIs nested inside a URI (redirectors) that
+# uri_list_canonicalize follows
+use constant MAX_URI_NESTING => 10;
+
+# maximum bytes of text taken from pdftotext for all the PDFs of a message
+use constant MAX_PDF_TEXT_LENGTH => 1000000;
+
+# maximum zip headers, two or three for each file, in an archive that the
+# Archive handler opens; Archive::Zip makes an object for each one it reads
+use constant MAX_ZIP_HEADERS => 10000;
+
+# maximum NS records of a domain that URIDNSBL follows
+use constant MAX_URIDNSBL_NS_RECORDS => 8;
+
+# maximum addresses of a host that URIDNSBL looks up in DNS blocklists
+use constant MAX_URIDNSBL_ADDRESSES => 4;
+
+# maximum values of one tag, such as the author domains of a message, that
+# an AskDNS rule makes queries for
+use constant MAX_ASKDNS_TAG_VALUES => 20;
+
+# maximum author domains of a message whose ADSP the DKIM plugin looks up
+use constant MAX_ADSP_DOMAINS => 20;
 
 # used for meta rules and "if" conditionals in Conf::Parser
 use constant ARITH_EXPRESSION_LEXER => qr/(?:
