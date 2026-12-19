@@ -1,0 +1,25 @@
+name: Bug 8632 probe (temporary)
+
+on:
+    push:
+      branches: [ gha-windows-coverage ]
+      paths: [ '.github/workflows/b8632_probe_tmp.yml' ]
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build and run the test copies
+      run: sh t/b8632_run.sh
+
+  openindiana:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build and run the test copies in OpenIndiana
+      uses: vmactions/openindiana-vm@v1.2.0
+      with:
+        release: '202610-build'
+        copyback: false
+        run: sh t/b8632_run.sh
