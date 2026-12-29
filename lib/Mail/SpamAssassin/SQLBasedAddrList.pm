@@ -258,6 +258,7 @@ sub get_addr_entry {
         $cnt ? "found $cnt entries" : 'no entries found',
         join('|',@args) );
   }
+  $entry->{stored_msgcount} = $entry->{msgcount};
   $sth->finish();
 
   # tests t/sql_based_w*.t look for this dbg line in this format
@@ -290,7 +291,12 @@ sub add_score {
   my ($email, $ip) = $self->_unpack_addr($entry->{addr});
 
   $entry->{msgcount} += 1;
+  # add this change to the row, its count can differ from the count read
+  my $delta = $entry->{msgcount} - ($entry->{stored_msgcount} || 0);
+  $entry->{stored_msgcount} = $entry->{msgcount};
   $entry->{totscore} += $score;
+  # without a row, all of the entry is new, also what check_address moved to it
+  my ($newcount, $newscore) = $entry->{exists_p} ? (1, $score) : ($delta, $entry->{totscore});
   my $signedby = $entry->{signedby};
   
   return $entry  unless $email ne '' && (defined $ip || defined $signedby);
@@ -307,13 +313,13 @@ sub add_score {
       @signedby = !defined $signedby ? () : split(' ', lc $signedby);
       @signedby = ( '' )  if !@signedby;
     }
-    my @args = ($self->{_username}, $email, $ip, 1, $score);
+    my @args = ($self->{_username}, $email, $ip, $newcount, $newscore);
     my $sql = sprintf("INSERT INTO %s (%s) VALUES (%s)", $self->{tablename},
                       join(',', @fields),  join(',', ('?') x @fields));
     if ($self->{dsn} =~ /^DBI:(?:pg|SQLite)/i) {
-       $sql .= " ON CONFLICT (username, email, signedby, ip) DO UPDATE set msgcount = ?, totscore = " . $self->{tablename} . ".totscore + ?";
+       $sql .= " ON CONFLICT (username, email, signedby, ip) DO UPDATE set msgcount = " . $self->{tablename} . ".msgcount + ?, totscore = " . $self->{tablename} . ".totscore + ?";
     } elsif ($self->{dsn} =~ /^DBI:(?:mysql|MariaDB)/i) {
-       $sql .= " ON DUPLICATE KEY UPDATE msgcount = ?, totscore = totscore + ?";
+       $sql .= " ON DUPLICATE KEY UPDATE msgcount = msgcount + ?, totscore = totscore + ?";
     }
 
     my $sth = $self->{dbh}->prepare($sql);
@@ -327,7 +333,7 @@ sub add_score {
     if (!$self->{_with_awl_signer} && !(defined $signedby and $signedby =~ /^spf\-/)) {
       my $rc;
       if ($self->{dsn} =~ /^DBI:(?:pg|SQLite|mysql|MariaDB)/i) {
-          $rc = $sth->execute(@args, $entry->{msgcount}, $score);
+          $rc = $sth->execute(@args, $delta, $newscore);
       } else {
           $rc = $sth->execute(@args);
       }
@@ -343,7 +349,7 @@ sub add_score {
       for my $s (@signedby) {
         my $rc;
 	if ($self->{dsn} =~ /^DBI:(?:pg|SQLite|mysql|MariaDB)/i) {
-          $rc = $sth->execute(@args, $s, $entry->{msgcount}, $score);
+          $rc = $sth->execute(@args, $s, $delta, $newscore);
 	} else {
 	  $rc = $sth->execute(@args, $s);
 	}
@@ -363,9 +369,9 @@ sub add_score {
     # insert failed, assume primary key constraint, so try the update
 
     my $sql = "UPDATE $self->{tablename} ".
-              "SET msgcount = ?, totscore = totscore + ? ".
+              "SET msgcount = msgcount + ?, totscore = totscore + ? ".
               "WHERE username = ? AND email = ?";
-    my(@args) = ($entry->{msgcount}, $score, $self->{_username}, $email);
+    my(@args) = ($delta, $newscore, $self->{_username}, $email);
     if ($self->{_with_awl_signer}) {
       my @signedby = !defined $signedby ? () : split(' ', lc $signedby);
       if (!@signedby) {
@@ -466,6 +472,55 @@ sub remove_entry {
     # but the common codepath already provides this in SpamAssassin.pm
   }
   $entry = undef; # slight cleanup since it is now gone
+}
+
+=head2 get_signer
+
+public instance (String) get_signer (String $addr)
+
+Description:
+This method returns the signer that set_signer stored for C<$addr>.
+
+=cut
+
+sub get_signer {
+  my ($self, $addr) = @_;
+
+  my ($email) = $self->_unpack_addr($addr);
+  my ($signer) = $self->{dbh}->selectrow_array(
+    "SELECT signedby FROM $self->{tablename} ".
+    "WHERE username = ? AND email = ? AND ip = 'signer'",
+    undef, $self->{_username}, $email);
+  dbg("auto-welcomelist: sql-based get_signer $email: SQL error: %s",
+      $self->{dbh}->errstr) if $self->{dbh}->err;
+
+  return $signer;
+}
+
+=head2 set_signer
+
+public instance () set_signer (String $addr, String $signer)
+
+Description:
+This method stores C<$signer> for C<$addr> in a row of its own, with the
+ip "signer".  If C<$signer> is undefined, it only removes that row.
+
+=cut
+
+sub set_signer {
+  my ($self, $addr, $signer) = @_;
+
+  my ($email) = $self->_unpack_addr($addr);
+  my @key = ($self->{_username}, $email);
+  $self->{dbh}->do("DELETE FROM $self->{tablename} ".
+    "WHERE username = ? AND email = ? AND ip = 'signer'", undef, @key);
+  if (defined $signer) {
+    $self->{dbh}->do("INSERT INTO $self->{tablename} ".
+      "(username, email, ip, signedby) VALUES (?, ?, 'signer', ?)",
+      undef, @key, $signer)
+      or dbg("auto-welcomelist: sql-based set_signer $email: SQL error: %s",
+             $self->{dbh}->errstr);
+  }
 }
 
 =head2 finish

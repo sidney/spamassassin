@@ -340,15 +340,11 @@ sub _check_dmarc {
   return if index($from_addr, '@') == -1;
   my $from_domain = ($pms->get('From:first:addr:host'))[0];
 
-  my $mfrom_domain = ($pms->get('EnvelopeFrom:first:addr:host'))[0];
-  if (!defined $mfrom_domain) {
-    $mfrom_domain = ($pms->get('From:first:addr:domain'))[0];
-    return if !defined $mfrom_domain;
-    dbg("EnvelopeFrom header not found, using From");
-  }
-  if(!is_fqdn_valid($mfrom_domain)) {
-    dbg("Invalid domain name $mfrom_domain");
-    return;
+  # the domain of the envelope sender the SPF result is for
+  my ($mfrom_domain) = ($pms->{spf_sender} // '') =~ /([^\@]*)\z/;
+  if (!is_fqdn_valid($mfrom_domain)) {
+    dbg("no valid domain for an SPF mfrom result");
+    undef $mfrom_domain;
   }
 
   my $spf_status = 'none';
@@ -367,54 +363,72 @@ sub _check_dmarc {
   elsif ($pms->{spf_helo_neutral})   { $spf_helo_status = 'neutral'; }
   elsif ($pms->{spf_helo_softfail})  { $spf_helo_status = 'softfail'; }
 
+  # the HELO name stands in for a null envelope sender (RFC 7208 2.4)
+  if (!defined $mfrom_domain && $pms->{spf_helo_lasthop} &&
+        is_fqdn_valid($lasthop->{lc_helo}) &&
+        (($pms->get('EnvelopeFrom'))[0] // 'unknown') eq '') {
+    ($mfrom_domain, $spf_status) = ($lasthop->{lc_helo}, $spf_helo_status);
+  }
+
   my $dmarc = Mail::DMARC::PurePerl->new();
-  # use our Net::DNS::Resolver object, as for Mail::DKIM's ADSP lookups
-  $dmarc->set_resolver($self->{main}->{resolver}->get_resolver);
+  # our resolver's settings, but each lookup is resent after 1 s, 3 s in all
+  my $res = $self->{main}->{resolver}->get_resolver;
+  $dmarc->set_resolver(Net::DNS::Resolver->new(
+    nameservers => [$res->nameservers], port => $res->port,
+    force_v4 => $res->force_v4, udppacketsize => $res->udppacketsize,
+    tcp_timeout => $res->tcp_timeout, dnsrch => 0, defnames => 0,
+    retrans => 1, retry => 2));
   $dmarc->source_ip($lasthop->{ip});
   $dmarc->header_from_raw($from_addr);
 
   my $suppl_attrib = $pms->{msg}->{suppl_attrib};
-  if (defined $suppl_attrib && exists $suppl_attrib->{dkim_signatures}) {
-    my $dkim_signatures = $suppl_attrib->{dkim_signatures};
-    foreach my $signature ( @$dkim_signatures ) {
-      $dmarc->dkim( domain => $signature->domain, result => $signature->result );
-      dbg("DKIM result for domain " . $signature->domain . ": " . $signature->result);
-    }
-  } else {
-    if (ref($pms->{dkim_verifier})) {
-      $dmarc->dkim($pms->{dkim_verifier});
-    } else {
-      # No DKIM signature/verifier available; record an explicit "none"
-      # result so save_aggregate() doesn't choke on an unset dkim field.
-      $dmarc->dkim([{ domain => '', result => 'none' }]);
-    }
+  my @signatures;
+  if (defined $suppl_attrib && ref $suppl_attrib->{dkim_signatures}) {
+    @signatures = @{$suppl_attrib->{dkim_signatures}};
+  } elsif (ref($pms->{dkim_verifier})) {
+    @signatures = $pms->{dkim_verifier}->signatures;
   }
+  my @dkim;
+  foreach my $signature (@signatures) {
+    my($domain, $dkim_result) = ($signature->domain, $signature->result);
+    # Mail::DMARC dies on a signature that has no domain or no result
+    next if !defined $domain || !defined $dkim_result ||
+            $signature->isa('Mail::DKIM::DkSignature');
+    $dkim_result = 'temperror'  if $dkim_result eq 'invalid';
+    push(@dkim, { domain => $domain, selector => $signature->selector,
+                  result => $dkim_result,
+                  human_result => $signature->result_detail });
+    dbg("DKIM result for domain $domain: $dkim_result");
+  }
+  # an explicit "none" result so save_aggregate() doesn't choke on an unset
+  # dkim field
+  $dmarc->dkim(@dkim ? \@dkim : [{ domain => '', result => 'none' }]);
 
   my $result;
   my $timeout = $pms->{conf}->{dmarc_timeout};
   my $timer = Mail::SpamAssassin::Timeout->new(
                 { secs => $timeout, deadline => $pms->{master_deadline} });
   my $err = $timer->run_and_catch(sub {
+    # the HELO result only when there is no envelope sender domain
     $dmarc->spf([
-      {
+      (defined $mfrom_domain ? {
         scope  => 'mfrom',
         domain => $mfrom_domain,
         result => $spf_status,
-      },
-      {
+      } : {
         scope  => 'helo',
         domain => $lasthop->{lc_helo},
         result => $spf_helo_status,
-      },
+      }),
     ]);
     $result = $dmarc->validate();
   });
   if ($timer->timed_out()) {
-    dbg("timed out after $timeout s evaluating domain $mfrom_domain");
+    dbg("timed out after $timeout s evaluating domain $from_domain");
     return;
   }
   if ($err) {
-    dbg("error while evaluating domain $mfrom_domain: $err");
+    dbg("error while evaluating domain $from_domain: $err");
     return;
   }
 
@@ -458,9 +472,14 @@ sub _check_dmarc {
   if (defined $pms->{dmarc_result} && $pms->{conf}->{dmarc_save_reports}) {
     my $rua = eval { $result->published()->rua(); };
     if (defined $rua && index($rua, 'mailto:') >= 0) {
-      eval { $dmarc->save_aggregate(); };
-      if ($@) {
-        info("report could not be saved: $@");
+      # checking the rua addresses makes DNS queries: within dmarc_timeout too
+      my $save_timer = Mail::SpamAssassin::Timeout->new(
+                    { secs => $timeout, deadline => $pms->{master_deadline} });
+      my $save_err = $save_timer->run_and_catch(sub { $dmarc->save_aggregate(); });
+      if ($save_timer->timed_out()) {
+        info("report could not be saved: timed out after $timeout s");
+      } elsif (defined $save_err) {
+        info("report could not be saved: $save_err");
       } else {
         dbg("report will be sent to $rua");
       }
@@ -515,9 +534,18 @@ sub _check_arc_override {
   return if !defined $pms->{dmarc_result} || $pms->{dmarc_result} eq 'pass';
   return unless $pms->{arc_auth_results};
 
+  # a sealer's dmarc result is for the From domain that it names
+  my $from_domain = lc(($pms->get('From:first:addr:host'))[0] // '');
+  return if $from_domain eq '';
+
   foreach my $aar (@{$pms->{arc_auth_results}}) {
     my $dmarc_aar = $aar->{results}{dmarc};
     next if !$dmarc_aar || $dmarc_aar->{result} ne 'pass';
+    if (lc($dmarc_aar->{properties}{header}{from} // '') ne $from_domain) {
+      dbg("trusted ARC AAR i=%s: dmarc=pass is not for %s",
+          $aar->{arc_index}, $from_domain);
+      next;
+    }
     dbg("DMARC overridden by trusted ARC AAR i=%s: dmarc=%s",
         $aar->{arc_index}, $dmarc_aar->{result});
     $pms->{dmarc_result} = 'pass';

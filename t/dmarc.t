@@ -22,16 +22,16 @@ use constant HAS_BUGGY_MAILDMARC => HAS_MAILDMARC && eval {
 plan skip_all => "Net tests disabled" unless conf_bool('run_net_tests');
 plan skip_all => "Needs Mail::SPF" unless HAS_MAILSPF;
 plan skip_all => "Needs Mail::DMARC::PurePerl" unless HAS_MAILDMARC;
-# the fix, in Mail::DMARC 2.20260827, needs Perl 5.34.3
+# the fix, in Mail::DMARC 2.20260827, needs Perl 5.36
 plan skip_all => "Mail::DMARC::PurePerl $Mail::DMARC::PurePerl::VERSION has a known exists_in_dns() bug"
-  if HAS_BUGGY_MAILDMARC && $] < 5.034003;
+  if HAS_BUGGY_MAILDMARC && $] < 5.036;
 plan skip_all => "Needs Mail::DKIM::Verifier >= 0.31" unless HAS_DKIM_VERIFIER ;
 if (HAS_BUGGY_MAILDMARC) {
   plan tests => 1;
   fail("Mail::DMARC::PurePerl $Mail::DMARC::PurePerl::VERSION has a known exists_in_dns() bug, upgrade Mail::DMARC to 2.20260827 or later");
   exit;
 }
-plan tests => 18;
+plan tests => 23;
 
 tstprefs("
 
@@ -104,6 +104,32 @@ ok_all_patterns();
 
 sarun ("-t < data/spam/dmarc/strictrejectko.eml", \&patterns_run_cb);
 ok_all_patterns();
+
+# also with a signature that has no domain or no result
+foreach my $tags ("c=relaxed/relaxed;", "c=seal/seal; i=5; d=example.net;") {
+  open(IN, "<data/spam/dmarc/rejectko.eml") or die;
+  open(OUT, ">$workdir/dkim.eml") or die;
+  print OUT "DKIM-Signature: v=1; a=rsa-sha256; $tags s=s1; h=from; bh=AAAA; b=AAAA\n",
+            <IN>;
+  close IN;
+  close OUT or die;
+  sarun ("-t < $workdir/dkim.eml", \&patterns_run_cb);
+  ok_all_patterns();
+}
+
+# also when the caller has looked for signatures and found none
+{
+  my $sa = create_saobj({ local_tests_only => 0, dont_copy_prefs => 1 });
+  $sa->init(1);
+  open(IN, "<data/spam/dmarc/rejectko.eml") or die;
+  my $mail = $sa->parse([<IN>], 1, { dkim_signatures => undef });
+  close IN;
+  my $status = $sa->check($mail);
+  like($status->get_names_of_tests_hit(), qr/\bDMARC_REJECT\b/, 'no signatures from the caller');
+  $status->finish();
+  $mail->finish();
+  $sa->finish();
+}
 
 ##
 ## QUAR

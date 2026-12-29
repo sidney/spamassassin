@@ -946,7 +946,8 @@ sub _extract {
     push @{$coll->{flags}}, 'NoText';
     push @{$coll->{text}}, 'NoText';
   } else {
-    if ($text =~ /<a\s(?:[^>]*\s)?href="([^">]*)"/) {
+    # where a start fails, so does every later start before the next ">"
+    if ($text =~ /<a\s(?:(?:[^>]*\s)?href="([^">]*)"|[^>]*+(*SKIP)(*FAIL))/) {
       push @{$coll->{flags}}, 'ActionURI';
       dbg("extracttext: ActionURI: $1");
       push @{$coll->{text}}, $text;
@@ -1044,7 +1045,7 @@ sub post_message_parse {
   my $conf = $self->{main}->{conf};
   my $maxparts = $conf->{extracttext_maxparts};
   my $ttimeout = $conf->{extracttext_timeout_total} ||
-    $conf->{extracttext_timeout} > 10 ? $conf->{extracttext_timeout} : 10;
+    ($conf->{extracttext_timeout} > 10 ? $conf->{extracttext_timeout} : 10);
   my $nparts = 0;
   foreach my $part ($msg->find_parts(qr/./, 1)) {
     next unless $part->is_leaf;

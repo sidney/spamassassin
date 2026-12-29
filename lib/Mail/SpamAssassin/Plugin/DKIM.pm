@@ -135,6 +135,7 @@ use Mail::SpamAssassin::Plugin;
 use Mail::SpamAssassin::Logger;
 use Mail::SpamAssassin::Timeout;
 use Mail::SpamAssassin::Util qw(idn_to_ascii);
+use Mail::SpamAssassin::Constants qw(MAX_ADSP_DOMAINS MAX_DKIM_WELCOMELIST_AUTHORS);
 use version;
 
 use strict;
@@ -520,6 +521,9 @@ continues without the DKIM result. A numeric value is optionally suffixed
 by a time unit (s, m, h, d, w, indicating seconds (default), minutes, hours,
 days, weeks).
 
+The key lookups for the signatures of a message share one such time, and
+the ADSP lookups for its author domains another.
+
 =item dkim_max_signatures n             (default: 5)
 
 Maximum number of DKIM signatures that are verified per message, from 1
@@ -719,11 +723,12 @@ sub _dkim_load_modules {
           $eval_stat);
     } else {
       my $version = Mail::DKIM::Verifier->VERSION;
-      if (version->parse($version) >= version->parse(0.31)) {
+      if (version->parse($version) >= version->parse(0.40)) {
         dbg("dkim: using Mail::DKIM version $version");
       } else {
         info("dkim: Mail::DKIM $version is older than the required ".
-             "minimal version 0.31, suggested upgrade to 0.37 or later!");
+             "minimal version 0.40, its DNS lookups do not use ".
+             "SpamAssassin's resolver");
       }
       if (version->parse($version) >= version->parse(0.40)) {
         # Let Mail::DKIM use our interface to Net::DNS::Resolver.
@@ -745,6 +750,20 @@ sub _dkim_load_modules {
 
 # ---------------------------------------------------------------------------
 
+# returns the domain of i= if it is a subdomain of d= (Bug 7831), otherwise d=
+sub _signature_domain {
+  my ($sig) = @_;
+  my $d = $sig->domain;
+  return  if !defined $d || $d !~ /^[^\x00-\x20\x7f]+\z/;  # not a domain name
+  $d = lc $d;
+  my $i = $sig->identity;
+  if (defined $i && $i =~ /\@([^\@\x00-\x20\x7f]+)\z/) {
+    my $id = lc $1;
+    return $id  if $id =~ /.\.\Q$d\E\z/s;
+  }
+  return $d;
+}
+
 sub _check_dkim_signed_by {
   my ($self, $pms, $must_be_valid, $must_be_author_domain_signature,
       $acceptable_domains_ref) = @_;
@@ -761,7 +780,7 @@ sub _check_dkim_signed_by {
       next if $minimum_key_bits && $sig->{_spamassassin_key_size} &&
               $sig->{_spamassassin_key_size} < $minimum_key_bits;
     }
-    my ($sdid) = (defined $sig->identity)? $sig->identity =~ /\@(\S+)/ : ($sig->domain);
+    my $sdid = _signature_domain($sig);
     next if !defined $sdid;  # a signature with a missing required tag 'd' or 'i' ?
     $sdid = lc $sdid;
     if ($must_be_author_domain_signature) {
@@ -866,7 +885,8 @@ sub _check_dkim_from_authres {
 
   foreach my $dkim_result (@{$pms->{authres_parsed}{dkim}}) {
     my $result = lc($dkim_result->{result} || '');
-    next unless $result =~ /^(pass|fail|neutral|none|policy|temperror|permerror)$/;
+    # "none" means that the message was not signed
+    next unless $result =~ /^(pass|fail|neutral|policy|temperror|permerror)$/;
 
     my $props = $dkim_result->{properties}{header} || {};
     my $domain = $props->{d};
@@ -920,8 +940,9 @@ sub _check_dkim_from_authres {
 # with DKIM-Signature fields.  The author domain's signature is usually the
 # bottom-most one, added first.  In that case only, move the signatures
 # whose d= is an author domain, or a parent domain of one, to the first
-# signature fields, so that they are among the ones verified.  Other fields
-# keep their place.
+# signature fields, so that they are among the ones verified.  Signatures of
+# other subdomains of the same organization, which DMARC accepts too, are
+# next.  Other fields keep their place.
 sub _prefer_author_signatures {
   my($pms, $str, $max) = @_;
 
@@ -934,15 +955,32 @@ sub _prefer_author_signatures {
 
   my @authors = map { lc } keys %{$pms->{dkim_author_domains} || {}};
   return $str  if !@authors;
-  my(@aligned, @other);
+  my(@d, %al, %org);
+  my $rb = $pms->{main}->{registryboundaries};
   for my $i (@si) {
-    my $d = $f[$i] =~ /[;:\s]d[ \t\r\n]*=[ \t\r\n]*([^;\s]+)/i ? lc $1 : '';
-    my $al = $d ne '' && grep { $_ eq $d || substr($_, -length($d)-1) eq ".$d" } @authors;
-    push @{ $al ? \@aligned : \@other }, $f[$i];
+    push @d, $f[$i] =~ /[;:\s]d[ \t\r\n]*=[ \t\r\n]*([^;\s]+)/i ? lc $1 : '';
+    $al{$d[-1]} = 0;
+    $org{$rb->trim_domain($d[-1])} = 0;
   }
+  for my $dom (@authors) {
+    $al{$dom} = 1  if exists $al{$dom};
+    $org{$dom} = 1  if exists $org{$dom};
+    my $pos = length($dom) > 256 ? length($dom) - 256 : 0;
+    while (($pos = index($dom, '.', $pos) + 1) > 0) {
+      my $parent = substr($dom, $pos);
+      $al{$parent} = 1  if exists $al{$parent};
+      $org{$parent} = 1  if exists $org{$parent};
+    }
+  }
+  my(@aligned, @related, @other);
+  for my $n (0 .. $#si) {
+    push @{ $d[$n] eq '' ? \@other : $al{$d[$n]} ? \@aligned :
+            $org{$rb->trim_domain($d[$n])} ? \@related : \@other }, $f[$si[$n]];
+  }
+  push @aligned, @related;
   return $str  if !@aligned;
   dbg("dkim: %d signatures, more than dkim_max_signatures %d, verifying ".
-      "the %d author domain signature(s) first", scalar @si, $max, scalar @aligned);
+      "%d of the author's domain or organization first", scalar @si, $max, scalar @aligned);
   my @new = (@aligned, @other);
   $f[$_] = shift @new  for @si;
   return join('', @f) . $rest;
@@ -1040,6 +1078,8 @@ sub _check_signature {
   $str = _prefer_author_signatures($pms, $str, $max_sigs);
   # feeding large chunk to Mail::DKIM is _much_ faster than line-by-line
   $str =~ s/\012/\015\012/gs  if $pms->{msg}->{line_ending} ne "\015\012";
+  # the body of a CRLF message can have lines that end in LF only
+  $str =~ s/(?<!\015)\012/\015\012/gs;
 
   if (!_header_whitespace_ok(\$str)) {
     dbg("dkim: header field name or signature field with a run of more ".
@@ -1065,7 +1105,11 @@ sub _check_signature {
     1;
   } or do {  # intercept die() exceptions and render safe
     my $eval_stat = $@ ne '' ? $@ : "errno=$!";  chomp $eval_stat;
+    die $eval_stat  if $eval_stat =~ /__alarm__ignore__\(.*\)/s;
     dbg("dkim: verification failed, intercepted error: $eval_stat");
+    $pms->{dkim_signed} = 1  if defined $pms->{msg}->get_header('DKIM-Signature');
+    $pms->{dkim_signatures_ready} = 1;
+    $pms->{dkim_signatures_dependable} = 1;
     return 0;           # cannot verify message
   };
   undef $str;
@@ -1114,6 +1158,9 @@ sub _check_signature {
   } elsif ($err) {
     chomp $err;
     dbg("dkim: DKIM public key lookup or verification failed: $err");
+    # keep the results of the signatures before the one that failed
+    $pms->{dkim_signed} = 1  if defined $pms->{msg}->get_header('DKIM-Signature');
+    @$signatures = grep { defined $_->result } $verifier->signatures;
   }
   $pms->{dkim_signatures_ready} = 1;
   if (!@$signatures || !$pms->{tests_already_hit}->{'__TRUNCATED'}) {
@@ -1139,7 +1186,8 @@ sub _check_valid_signature {
       next if !defined $signature->selector || $signature->selector eq "";
 
       my($info, $valid, $expired);
-      $valid = $signature->result eq 'pass';
+      my $d = _signature_domain($signature);
+      $valid = defined $d && $signature->result eq 'pass';
       $info = $valid ? 'VALID' : 'FAILED';
       if ($valid && $signature->UNIVERSAL::can("check_expiration")) {
         $expired = !$signature->check_expiration;
@@ -1161,7 +1209,6 @@ sub _check_valid_signature {
       push(@valid_signatures, $signature)  if $valid && !$expired;
 
       # check if we have a potential Author Domain Signature, valid or not
-      my ($d) = (defined $signature->identity)? $signature->identity =~ /\@(\S+)/ : ($signature->domain);
       if (!defined $d) {
         # can be undefined on a broken signature with missing required tags
       } else {
@@ -1244,6 +1291,10 @@ sub _check_dkim_adsp {
   # collect only fully qualified domain names, allow '-', think of IDN
   my @author_domains = grep { /.\.[a-z-]{2,}\z/si }
                             keys %{$pms->{dkim_author_domains}};
+  if (@author_domains > MAX_ADSP_DOMAINS) {
+    @author_domains = (sort @author_domains)[0 .. MAX_ADSP_DOMAINS - 1];
+    $pms->{msg}->{'dkim_adsp_truncated'} = 1;
+  }
 
   my %label =
    ('D' => 'discardable', 'A' => 'all', 'U' => 'unknown', 'N' => 'nxdomain',
@@ -1260,6 +1311,17 @@ sub _check_dkim_adsp {
     $practices_as_string = 'no author domains, ignored';
 
   } else {
+
+    # one dkim_timeout for the lookups of all author domains; Mail::DKIM
+    # stops the timer while it waits for each query, so give our resolver,
+    # which it uses for them, the same deadline
+    my $timeout = $pms->{conf}->{dkim_timeout};
+    my $deadline = $pms->{master_deadline};
+    if ($timeout && $timeout > 0) {
+      my $t = Time::HiRes::time() + $timeout;
+      $deadline = $t  if !defined $deadline || $t < $deadline;
+    }
+    local $self->{main}->{resolver}->{send_deadline} = $deadline;
 
     foreach my $author_domain (@author_domains) {
       my $adsp;
@@ -1322,13 +1384,18 @@ sub _check_dkim_adsp {
         } elsif (!$self->_dkim_load_modules()) {
           dbg("dkim: adsp not retrieved, module Mail::DKIM not available");
 
+        } elsif (defined $deadline && Time::HiRes::time() >= $deadline) {
+          # the lookups of earlier author domains used up the time
+          dbg("dkim: adsp not retrieved, no time left for domain %s",
+              $author_domain);
+          $pms->{msg}->{'dkim_adsp_truncated'} = 1;
+
         } else {  # do the ADSP DNS lookup
           my $timemethod = $self->{main}->time_method("check_dkim_adsp");
 
           my $practices;  # author domain signing practices object
-          my $timeout = $pms->{conf}->{dkim_timeout};
           my $timer = Mail::SpamAssassin::Timeout->new(
-                    { secs => $timeout, deadline => $pms->{master_deadline} });
+                    { secs => $timeout, deadline => $deadline });
           my $err = $timer->run_and_catch(sub {
             eval {
               if (Mail::DKIM::AuthorDomainPolicy->UNIVERSAL::can("fetch")) {
@@ -1397,6 +1464,10 @@ sub _check_dkim_welcomelist {
   my $authors_str = join(", ", @{$pms->{dkim_author_addresses}});
   if ($authors_str eq '') {
     dbg("dkim: check_dkim_welcomelist: could not find author address");
+    return;
+  }
+  if (@{$pms->{dkim_author_addresses}} > MAX_DKIM_WELCOMELIST_AUTHORS) {
+    dbg("dkim: check_dkim_welcomelist: too many author addresses");
     return;
   }
 
@@ -1516,7 +1587,7 @@ sub _wlcheck_list {
       }
     }
 
-    my ($sdid) = (defined $signature->identity)? $signature->identity =~ /\@(\S+)/ : ($signature->domain);
+    my $sdid = _signature_domain($signature);
     $sdid = lc $sdid  if defined $sdid;
 
     my %tried_authors;

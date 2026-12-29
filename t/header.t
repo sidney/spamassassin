@@ -2,7 +2,7 @@
 
 use lib '.'; use lib 't';
 use SATest; sa_t_init("header");
-use Test::More tests => 38;
+use Test::More tests => 42;
 
 # ---------------------------------------------------------------------------
 
@@ -151,4 +151,28 @@ tstprefs('
 
 ok (sarun ("-L -t < data/nice/006", \&patterns_run_cb));
 ok_all_patterns();
+
+##########################################
+
+# delete_header() uses each call's own pattern (Bug 8559)
+
+my $sa = create_saobj({ dont_copy_prefs => 1 });
+$sa->init(0);
+my $msg = $sa->parse("X-Spam-Relays-Trusted: x\nX-Spam-Relays-Untrusted: x\nX-Spam-Status: No\n\nbody\n");
+$msg->delete_header('X-Spam-Relays-Trusted');
+ok (!defined $msg->get_header('X-Spam-Relays-Trusted') && defined $msg->get_header('X-Spam-Relays-Untrusted'));
+$msg->delete_header('X-Spam-.*');
+ok (!defined $msg->get_header('X-Spam-Relays-Untrusted') && !defined $msg->get_header('X-Spam-Status'));
+$msg->finish();
+
+# the line end of a field is not an illegal character
+foreach (["h\xe8llo", 0], ["h\xe8ll\xf2", 1]) {
+  my ($subject, $hit) = @$_;
+  $msg = $sa->parse("Subject: $subject\n\nbody\n");
+  my $status = $sa->check($msg);
+  is ($status->get_names_of_tests_hit() =~ /\bSUBJ_ILLEGAL_CHARS\b/ ? 1 : 0, $hit);
+  $status->finish();
+  $msg->finish();
+}
+$sa->finish();
 

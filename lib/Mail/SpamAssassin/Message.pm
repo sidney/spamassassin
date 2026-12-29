@@ -55,6 +55,8 @@ use Mail::SpamAssassin::Message::Metadata;
 use Mail::SpamAssassin::Constants qw(:sa);
 use Mail::SpamAssassin::Logger;
 use Mail::SpamAssassin::Timeout;
+use Time::HiRes ();
+use Time::Local ();
 
 our @ISA = qw(Mail::SpamAssassin::Message::Node);
 
@@ -241,25 +243,29 @@ sub new {
       # $4 = hour
       # $5 = min
       # $6 = sec
-      my @arr = localtime(timelocal($6,$5,$4,$1,$MONTH{lc($2)}-1,$3));
-      my $address;
+      # timelocal() dies on an impossible date
+      my @arr = eval {
+        localtime(Time::Local::timelocal($6,$5,$4,$1,($MONTH{lc($2)}||0)-1,$3));
+      };
+      my $address = '';
       foreach (@message) {
   	if (/^From:[^<]*<([^>]+)>/) {
   	    $address = $1;
   	    last;
-  	} elsif (/^From:\s*([^<> ]+)/) {
+  	} elsif (/^From:\s*([^<>\s]+)/) {
   	    $address = $1;
   	    last;
   	}
       }
-      $self->{'mbox_sep'} = "From $address $DAY_OF_WEEK[$arr[6]] $2 $1 $4:$5:$6 $3\n";
+      $self->{'mbox_sep'} = "From $address $DAY_OF_WEEK[$arr[6]] $2 $1 $4:$5:$6 $3\n"
+        if @arr;
     }
   }
 
   # bug 4363
   # Check to see if we should do CRLF instead of just LF
   # For now, just check the first and last line and do whatever it does
-  if (index($message[0], "\015\012") != -1 || index($message[-1], "\015\012") != -1) {
+  if (@message && (index($message[0], "\015\012") != -1 || index($message[-1], "\015\012") != -1)) {
     $self->{line_ending} = "\015\012";
     dbg("message: line ending changed to CRLF");
   }
@@ -270,6 +276,20 @@ sub new {
   # Go through all the header fields of the message
   my $hdr_errors = 0;
   my $header;
+  # A line is a header field if a mail server reads it as one.  Postfix takes
+  # a name of printable ASCII, then blanks, then a colon.  Exim also takes
+  # bytes above 127 in the name, an empty name and VT, FF and CR as blanks.
+  # For Exim the colon may stand on a continuation line.
+  my $is_field = sub {
+    return 1 if $_[0] =~ /^(?:[\041-\071\073-\176\200-\377]+[ \t\013\014\015]*)?:/;
+    return 0 if $_[0] !~ /^[\041-\071\073-\176\200-\377]+[ \t\013\014\015]*\012?\z/;
+    for my $next (@message) {
+      return 1 if $next =~ /^[ \t][ \t\013\014\015]*:/;
+      return 0 if $next !~ /^[ \t][ \t\013\014\015]*\012?\z/;
+    }
+    return 0;
+  };
+
   for (;;) {
     # make sure not to lose the last header field when there is no body
     my $eof = !@message;
@@ -306,15 +326,22 @@ sub new {
 	    $key = substr($key, 0, MAX_HEADER_KEY_LENGTH);
 	    $self->{'truncated_header'} = 1;
 	  }
+	  my $long_ct;
 	  if (length($value) > MAX_HEADER_VALUE_LENGTH) {
+	    # as in _part_header
+	    $long_ct = [ map { defined $_ ? substr($_, 0, MAX_HEADER_VALUE_LENGTH) : $_ }
+	                 Mail::SpamAssassin::Util::parse_content_type($value) ]
+	      if lc $key eq 'content-type';
 	    $value = substr($value, 0, MAX_HEADER_VALUE_LENGTH);
 	    $self->{'truncated_header'} = 1;
+	    $self->{'mime_header_truncated'} = 1  if $key =~ /^Content-/i;
 	  }
-          $self->header($key, $value);
+          $self->{'long_content_type'} = $long_ct
+            if defined $self->header($key, $value) && lc $key eq 'content-type';
         }
       }
 
-      if ($current eq $self->{line_ending}) {  # a regular end of a header section
+      if ($current =~ /^\015?\012\z/) {  # a regular end of a header section
 	if ($eof) {
 	  $self->{'missing_head_body_separator'} = 1;
 	} else {
@@ -322,7 +349,8 @@ sub new {
 	}
 	last;
       }
-      elsif ($current =~ /^--/) {  # mime boundary encountered, bail out
+      # a "--" line that is not a header field is a mime boundary, bail out
+      elsif ($current =~ /^--/ && !$is_field->($current)) {
 	$self->{'missing_head_body_separator'} = 1;
 	unshift(@message, $current);
  	last;
@@ -330,11 +358,7 @@ sub new {
       # should we assume entering a body on encountering invalid header field?
       else {
         # no re "strict";  # since perl 5.21.8: Ranges of ASCII printables...
-        if ($current !~ /^[\041-\071\073-\176]+[ \t]*:/) {
-	  # A field name MUST be composed of printable US-ASCII characters
-	  # (i.e., characters that have values between 33 (041) and 126 (176),
-	  # inclusive), except colon (072). Obsolete header field syntax
-	  # allowed WSP before a colon.
+        if (!$is_field->($current)) {
 	  if (++$hdr_errors <= 3) {
 	    # just consume but ignore a few invalid header fields
 	  } else {  # enough is enough...
@@ -394,7 +418,7 @@ sub new {
 
   # Figure out the boundary
   my ($boundary);
-  ($self->{'type'}, $boundary) = Mail::SpamAssassin::Util::parse_content_type($self->header('content-type'));
+  ($self->{'type'}, $boundary) = _content_type($self);
   dbg("message: main message type: ".$self->{'type'});
 
 #  dbg("message: \$message[0]: \"" . $message[0] . "\"");
@@ -766,6 +790,7 @@ sub finish {
   delete $self->{'pristine_headers'};
   delete $self->{'line_ending'};
   delete $self->{'missing_head_body_separator'};
+  delete $self->{'handler_uris'};
 
   # Remove the queue variable, in case the body has not been parsed
   delete $self->{'parse_queue'};
@@ -930,10 +955,13 @@ sub parse_body {
 
 	  # Add the new message to the current node
           $msg->add_body_part($msg_obj);
+	  $self->{'mime_header_truncated'} = 1
+	    if $msg_obj->{'mime_header_truncated'};
 
 	  # now this is the sneaky bit ... steal the sub-message's parse_queue
 	  # and add it to ours.  then we'll handle the sub-message in our
 	  # normal loop and get all the glory.  muhaha.  :)
+	  $_->[4] = $toparse->[4]  for @{$msg_obj->{'parse_queue'}};
 	  push(@{$self->{'parse_queue'}}, @{$msg_obj->{'parse_queue'}});
 	  delete $msg_obj->{'parse_queue'};
 
@@ -960,6 +988,38 @@ sub parse_body {
   delete $self->{'parse_queue'};
 }
 
+# store a header field of a MIME part, cut to the lengths used for the header
+# of the message
+sub _part_header {
+  my ($self, $part_msg, $header) = @_;
+  my ($key, $value) = split(/:\s*/, $header, 2);
+  if (length($key) > MAX_HEADER_KEY_LENGTH) {
+    $key = substr($key, 0, MAX_HEADER_KEY_LENGTH);
+    $self->{'truncated_header'} = 1;
+  }
+  my $long_ct;
+  if (defined $value && length($value) > MAX_HEADER_VALUE_LENGTH) {
+    # the type, boundary and charset are read from the whole value, so
+    # that the cut does not hide them
+    $long_ct = [ map { defined $_ ? substr($_, 0, MAX_HEADER_VALUE_LENGTH) : $_ }
+                 Mail::SpamAssassin::Util::parse_content_type($value) ]
+      if lc $key eq 'content-type';
+    $value = substr($value, 0, MAX_HEADER_VALUE_LENGTH);
+    $self->{'truncated_header'} = 1;
+    # rules do not see what is cut off
+    $self->{'mime_header_truncated'} = 1  if $key =~ /^Content-/i;
+  }
+  $part_msg->{'long_content_type'} = $long_ct
+    if defined $part_msg->header($key, $value) && lc $key eq 'content-type';
+}
+
+# parse_content_type() of a part's Content-Type field
+sub _content_type {
+  my ($msg) = @_;
+  return @{$msg->{'long_content_type'}} if $msg->{'long_content_type'};
+  return Mail::SpamAssassin::Util::parse_content_type($msg->header('content-type'));
+}
+
 =item _parse_multipart()
 
 Generate a root node, and for each child part call parse_body()
@@ -970,8 +1030,14 @@ to generate the tree.
 sub _parse_multipart {
   my($self, $toparse) = @_;
 
-  my ($msg, $boundary, $body, $subparse) = @{$toparse};
+  my ($msg, $boundary, $body, $subparse, $view) = @{$toparse};
   my $nested_boundary = 0;
+  $view ||= '';
+
+  # in the copy parsed as Dovecot does (see below), a boundary is cut to
+  # its first 80 bytes
+  $boundary = substr($boundary, 0, 80)
+    if $view eq 'dovecot' && defined $boundary;
 
   # we're not supposed to be a leaf, so prep ourselves
   $msg->{'body_parts'} = [];
@@ -989,6 +1055,26 @@ sub _parse_multipart {
   # information before making any changes!
   my $dash_boundary = defined $boundary ? "--$boundary" : undef;
   my $dash_len = defined $boundary ? length $dash_boundary : 0;
+
+  # Dovecot keeps only the first 80 bytes of a boundary, so for a longer
+  # one it can find delimiters where this parse finds none, and takes the
+  # close delimiter for a delimiter.  If it would show other parts, keep a
+  # copy of the body to parse that way too, as an extra child of this part.
+  my $dovecot_body;
+  if ($view eq '' && $dash_len > 82) {
+    my $dash_80 = substr($dash_boundary, 0, 82);
+    my $last = $#{$body};
+    $last--  while $last >= 0 && $body->[$last] !~ /\S/;
+    for my $i (0 .. $last) {
+      next if substr($body->[$i], 0, 82) ne $dash_80;
+      if (substr($body->[$i], 0, $dash_len) ne $dash_boundary
+          || (substr($body->[$i], $dash_len, 2) eq '--' && $i < $last)) {
+        $dovecot_body = [ @{$body} ];
+        $view = 'whole';  # the copy covers the parts below this one
+        last;
+      }
+    }
+  }
 
   # ignore preamble per RFC 1521, unless there's no boundary ...
   if ( defined $boundary ) {
@@ -1033,7 +1119,6 @@ sub _parse_multipart {
   my $found_last_end_boundary;
   my $inner_dash_boundary;
   my $last_delimiter;
-  my $partcnt = 0;
 
   my $line_count = @{$body};
   foreach ( @{$body} ) {
@@ -1106,7 +1191,7 @@ sub _parse_multipart {
       }
 
       ($part_msg->{'type'}, my $p_boundary, undef, undef, my $ct_was_missing) =
-          Mail::SpamAssassin::Util::parse_content_type($part_msg->header('content-type'));
+          _content_type($part_msg);
 
       # a MIME part hit the header field cap: make it visible to rules
       # (check_msg_parse_flags looks at the message, not at the part)
@@ -1130,7 +1215,7 @@ sub _parse_multipart {
       # we've created a new node object, so add it to the queue along with the
       # text that belongs to that part, then add the new part to the current
       # node to create the tree.
-      push(@{$self->{'parse_queue'}}, [ $part_msg, $p_boundary, $part_array, $subparse ]);
+      push(@{$self->{'parse_queue'}}, [ $part_msg, $p_boundary, $part_array, $subparse, $view ]);
       $msg->add_body_part($part_msg);
 
       if (defined $boundary) {
@@ -1147,8 +1232,8 @@ sub _parse_multipart {
 	}
       }
 
-      # Maximum parts to process, simply skip the rest of the parts
-      if (++$partcnt == 1000) {
+      # Maximum parts to process in the message, simply skip the rest
+      if (++$self->{mimepart_count} >= 1000) {
         dbg("message: mimepart limit exceeded, stopping parsing");
         $self->{'mimepart_limit_exceeded'} = 1;
         return;
@@ -1168,10 +1253,7 @@ sub _parse_multipart {
       # s/\s+$//;   # bug 5127: don't clean this up (yet)
       # no re "strict";  # since perl 5.21.8: Ranges of ASCII printables...
       if (/^[\041-\071\073-\176]+[ \t]*:/) {
-        if ($header) {
-          my ( $key, $value ) = split ( /:\s*/, $header, 2 );
-          $part_msg->header( $key, $value );
-        }
+        $self->_part_header($part_msg, $header) if $header;
         $header = $_;
 	next;
       }
@@ -1181,14 +1263,13 @@ sub _parse_multipart {
 	next;
       }
       else {
-        if ($header) {
-          my ( $key, $value ) = split ( /:\s*/, $header, 2 );
-          $part_msg->header( $key, $value );
-        }
+        $self->_part_header($part_msg, $header) if $header;
         # a nested multipart with our boundary (bug 7358), or with one that
         # starts with ours
         if (defined $boundary) {
-          my (undef, $nested_bound) = Mail::SpamAssassin::Util::parse_content_type($part_msg->header('content-type'));
+          my ($nested_type, $nested_bound) = _content_type($part_msg);
+          # a part of another type is not a nested multipart, whatever its boundary
+          undef $nested_bound  if $nested_type !~ m{^multipart/};
           if (defined $nested_bound && $nested_bound eq $boundary) {
             $nested_boundary = 1;
           } elsif (defined $nested_bound && $boundary ne ''
@@ -1221,6 +1302,13 @@ sub _parse_multipart {
     push ( @{$part_array}, $_ );
   }
 
+  if ($dovecot_body) {
+    my $copy = Mail::SpamAssassin::Message::Node->new({ normalize=>$self->{normalize} });
+    $copy->{'type'} = $msg->{'type'};
+    $msg->add_body_part($copy);
+    push(@{$self->{'parse_queue'}}, [ $copy, $boundary, $dovecot_body, $subparse, 'dovecot' ]);
+  }
+
   # Look for a message epilogue
   # originally ignored whitespace:   0.185   0.2037   0.0654    0.757   0.00   0.00  TVD_TAB
   # ham FPs were all "." on a line by itself.
@@ -1250,7 +1338,7 @@ sub _parse_normal {
   dbg("message: parsing normal part");
 
   # 0: content-type, 1: boundary, 2: charset, 3: filename 4: ct_missing
-  my @ct = Mail::SpamAssassin::Util::parse_content_type($msg->header('content-type'));
+  my @ct = _content_type($msg);
 
   # multipart sections are required to have a boundary set ...  If this
   # one doesn't, assume it's malformed and revert to text/plain
@@ -1353,7 +1441,16 @@ my $warned_no_html_handler;
 
 sub apply_handlers {
   my ($self, $permsgstatus) = @_;
-  return if $self->{handlers_applied}++;
+  return if $permsgstatus->{handlers_applied}++;
+
+  # The parts are handled once.  A later PerMsgStatus, such as that of a Bayes
+  # learn after the scan, gets the URIs that the handlers found.  Their anchor
+  # text and later types are not kept.
+  if ($self->{handlers_applied}++) {
+    $permsgstatus->add_uri_detail_list(@$_) for @{$self->{handler_uris}};
+    return;
+  }
+  local $permsgstatus->{handlers_running} = 1;
 
   my $conf = $permsgstatus->{conf};
 
@@ -1371,18 +1468,23 @@ sub apply_handlers {
     parts_budget => $conf->{handler_max_parts} || 1000,
     deadline     => $permsgstatus->{master_deadline},   # scan-wide; may be undef
     part_secs    => $conf->{handler_time_limit} || 10,
+    secs_left    => $conf->{handler_max_time} || 30,   # for all the calls
     max_depth    => $conf->{handler_max_depth} || 8,
     seen         => {},   # content fingerprint -> seen (cycle/dedup guard)
   };
 
-  # Seed the worklist with every parsed node (containers included).  Synthetic
-  # children are appended as they are produced, driving recursion.
-  my @work = map { [$_, 0] } $self->find_parts(qr/./, 0);
+  # Seed the worklist with every parsed node (containers included), the text
+  # parts first: the time that other parts use up must not keep the text of
+  # the message from being rendered.  Synthetic children are appended as they
+  # are produced, driving recursion.
+  my @nodes = $self->find_parts(qr/./, 0);
+  my @work = map { [$_, 0] }
+    (grep { ($_->effective_type // '') =~ m{^text/} } @nodes),
+    (grep { ($_->effective_type // '') !~ m{^text/} } @nodes);
 
   while (my $item = shift @work) {
     my ($node, $depth) = @$item;
     last if $ctx->{deadline} && time > $ctx->{deadline};   # undef => no cap
-    last if $ctx->{parts_budget} <= 0;
     next if $depth > $ctx->{max_depth};
 
     my $type = $node->effective_type;
@@ -1406,6 +1508,13 @@ sub apply_handlers {
       next;
     }
 
+    # handler_max_time is used up: this part and those after it are not handled
+    if ($ctx->{secs_left} <= 0) {
+      dbg("handler: handler_max_time used up, parts from %s on not handled", $type);
+      $self->{handler_time_exceeded} = 1;
+      last;
+    }
+
     my $parts = $self->_invoke_handler($handler, $node, $ctx);
     next unless $parts && @$parts;
 
@@ -1422,14 +1531,22 @@ sub _invoke_handler {
   my ($obj, $method) = @$handler;
   my $pms = $ctx->{permsgstatus};
   my $parts;
-  my $t = Mail::SpamAssassin::Timeout->new({ secs => $ctx->{part_secs} });
+  my $secs = $ctx->{part_secs};
+  $secs = $ctx->{secs_left} if $ctx->{secs_left} < $secs;
+  my $start = Time::HiRes::time();
+  my $t = Mail::SpamAssassin::Timeout->new({ secs => $secs });
   $t->run(sub {
     eval { $parts = $obj->$method($node, $pms); 1 }
       or dbg("handler: %s->%s died on %s: %s",
              ref $obj, $method, $node->{type}, $@);
   });
-  dbg("handler: %s->%s timed out on %s", ref $obj, $method, $node->{type})
-    if $t->timed_out;
+  my $used = Time::HiRes::time() - $start;
+  $ctx->{secs_left} -= $used;
+  # a helper program of the handler can have the same limit and end first
+  if ($t->timed_out || $used >= $ctx->{part_secs}) {
+    dbg("handler: %s->%s timed out on %s", ref $obj, $method, $node->{type});
+    $self->{handler_time_exceeded} = 1;
+  }
   return $parts;
 }
 
@@ -1446,12 +1563,31 @@ sub _attach_parts {
     $pms->{handler_bytes_left} -= length($data // '');
 
     # content fingerprint: identical bytes can't loop forever, and identical
-    # repeated parts are processed once.  filename is deliberately excluded.
-    my $key = ($cp->{type} // '') . ':' . length($data // '')
-            . ':' . substr($data // '', 0, 64);
+    # repeated parts are processed once.  The filename itself is excluded, but
+    # the type it gives the part decides which handler sees it.
+    my $child = $self->_synth_node($cp);
+    # a text part from a handler has no message size to bound it: keep
+    # rawbody_part_scan_size of it
+    my $max_text = $pms->{conf}->{rawbody_part_scan_size};
+    if ($max_text && length($data // '') > $max_text
+        && ($child->effective_type // '') =~ m{^(?:text/|image/svg\+xml\z)}) {
+      dbg("handler: %s part of %d bytes cut to %d",
+          $child->effective_type, length($data), $max_text);
+      $data = substr($data, 0, $max_text);
+      $child = $self->_synth_node({ %$cp, data => $data });
+      $self->{handler_text_truncated} = 1;
+    }
+    my $bytes = $data // '';
+    utf8::encode($bytes) if utf8::is_utf8($bytes);
+    my $key = ($child->effective_type // '') . ':' . sha1_hex($bytes);
     next if $ctx->{seen}{$key}++;
 
-    my $child = $self->_synth_node($cp);
+    # handler_max_parts is used up: this part and those after it are left out
+    if ($ctx->{parts_budget} <= 0) {
+      dbg("handler: handler_max_parts used up, parts left out");
+      $self->{handler_parts_truncated} = 1;
+      last;
+    }
     push @{$node->{handler_parts}}, $child;   # separate array, ordered
     $ctx->{parts_budget}--;
     push @$work, [ $child, $depth + 1 ];      # drive recursion via worklist
@@ -1579,6 +1715,11 @@ sub get_body_text_array_common {
     dbg("$method_name: body_total_scan_size %d reached, truncating parts",
         $totalsize);
     $self->{'body_total_scan_size_exceeded'} = 1;
+  }
+
+  # decode UTF-8 bytes before they are joined to characters
+  if (grep { utf8::is_utf8($_) } @rnd) {
+    foreach (@rnd) { utf8::decode($_) if !utf8::is_utf8($_) }
   }
 
   my $text = '';

@@ -10,7 +10,7 @@ use SATest; sa_t_init("dkim");
 
 use vars qw(%patterns %anti_patterns);
 
-my $tests = 258;
+my $tests = 264;
 my $version;
 
 use constant HAS_DKIM_VERIFIER => eval {
@@ -192,7 +192,32 @@ closedir(DIR) or die "Error closing directory $dirname: $!";
 );
 test_samples(\@test_filenames, \@patt_antipatt_list);
 
+# a signature that makes Mail::DKIM die does not stop the ADSP check
+open(OUT, ">$workdir/seal.eml") or die;
+print OUT "DKIM-Signature: v=1; a=rsa-sha256; c=seal/seal; i=5; d=example.net;\n",
+          " s=s1; h=from; bh=AAAA; b=AAAA\n",
+          "From: test\@sa-test-dis.spamassassin.org\n\ntest\n";
+close OUT or die;
+test_samples(["$workdir/seal.eml"],
+             ['DKIM_SIGNED DKIM_INVALID DKIM_ADSP_DISCARD / DKIM_VALID']);
+
 STDOUT->autoflush(1);
+
+# with more signatures than dkim_max_signatures, those of the author's
+# organization are first
+{
+  my $order = sub {
+    my $msg = join('', map { "DKIM-Signature: v=1; d=$_; b=x\n" } @_) . "\n";
+    my $pms = { main => $spamassassin_obj,
+                dkim_author_domains => { 'news.example.com' => 1 } };
+    $msg = Mail::SpamAssassin::Plugin::DKIM::_prefer_author_signatures($pms, $msg, 2);
+    return join(' ', $msg =~ /d=([^;]+)/g);
+  };
+  is($order->(qw(a.org b.org mail.example.com example.com)),
+     'example.com mail.example.com a.org b.org', 'author organization first');
+  is($order->(qw(a.org b.com c.example.org)),
+     'a.org b.com c.example.org', 'no signature of the author organization');
+}
 
 END {
   $spamassassin_obj->finish  if $spamassassin_obj;

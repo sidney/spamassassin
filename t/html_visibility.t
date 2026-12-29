@@ -221,6 +221,21 @@ my @tests = (
         font_invalid_color => 0,
     },
     {
+        html               => '<span style="background-color: currentColor; color: red">X</span>',
+        visibility         => 'invisible',
+        font_invalid_color => 0,
+    },
+    {
+        html               => '<span style="color: red; background: currentColor">X</span>',
+        visibility         => 'invisible',
+        font_invalid_color => 0,
+    },
+    {
+        html               => '<div style="color: white; background-color: currentColor"><span style="color: black">X</span></div>',
+        visibility         => 'visible',
+        font_invalid_color => 0,
+    },
+    {
         html               => '<div style="transform: scale(0)">X</div>',
         visibility         => 'invisible',
         font_invalid_color => 0,
@@ -295,9 +310,14 @@ my @tests = (
         visibility         => 'visible',
         font_invalid_color => 0,
     },
+    {
+        html               => '<div style="left: -9999px"><span style="position: absolute; left: 0">X</span></div>',
+        visibility         => 'visible',
+        font_invalid_color => 0,
+    },
 );
 
-plan tests => scalar @tests * 2;
+plan tests => scalar(@tests) * 2 + 1;
 
 foreach my $test (@tests) {
     my $html = $test->{html};
@@ -318,4 +338,9 @@ foreach my $test (@tests) {
 
     is($font_invalid_color, $test->{font_invalid_color}, $html);
 }
+
+# &nbsp; is not text with low contrast
+my $html_obj = Mail::SpamAssassin::HTML->new(1,1);
+$html_obj->parse('<p>X</p><p style="color:#ffffff">&nbsp;</p>');
+is($html_obj->{results}->{font_low_contrast}, undef, 'no low contrast for &nbsp;');
 

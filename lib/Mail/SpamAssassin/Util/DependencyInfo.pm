@@ -47,7 +47,7 @@ our @MODULES = (
 },
 {
   'module' => 'HTML::Parser',
-  'version' => '3.43',
+  'version' => '3.72',
   'desc' => 'HTML is used for an ever-increasing amount of email so this dependency
   is unavoidable.  Run "perldoc -q html" for additional information.',
 },
@@ -135,6 +135,7 @@ our @OPTIONAL_MODULES = (
 {
   module => 'Mail::SPF',
   version => 0,
+  recommended_min_version => '3.20261105',
   desc => 'Used to check DNS Sender Policy Framework (SPF) records to fight email
   address forgery and make it easier to identify spams.',
 },
@@ -221,7 +222,7 @@ our @OPTIONAL_MODULES = (
 },
 {
   module => 'IO::Socket::SSL',
-  version => 1.76,
+  version => 1.994,
   desc => 'If you wish to use SSL encryption to communicate between spamc and
   spamd (the --ssl option to spamd), you need to install this
   module. (You will need the OpenSSL libraries and use the
@@ -237,13 +238,12 @@ our @OPTIONAL_MODULES = (
 },
 {
   module => 'Mail::DKIM',
-  version => '0.31',
-  recommended_min_version => '0.37',
+  version => '0.40',
   desc => 'If this module is installed and the DKIM plugin is enabled,
   SpamAssassin will perform DKIM signature verification when DKIM-Signature
   header fields are present in the message headers, and check ADSP rules
   (e.g. anti-phishing) when a mail message does not contain a valid author
-  domain signature. Version 0.37 or later is needed to fully support ADSP.'
+  domain signature.'
 },
 {
   module => 'DBI',
@@ -316,13 +316,13 @@ our @OPTIONAL_MODULES = (
 },
 {
   module => 'Archive::Zip',
-  version => 0,
+  version => '1.34',
   desc => 'Archive::Zip provides an interface to ZIP archive files.
   It is used by the optional OLEVBMacro Plugin and Archive handler.',
 },
 {
   module => 'Email::Address::XS',
-  version => 0,
+  version => '1.01',
   desc => 'Email::Address::XS is used to parse email addresses from header
   fields like To/From/cc, per RFC 5322. If installed, it may additionally
   be used by internal parser to process complex lists.',
@@ -503,6 +503,8 @@ sub debug_diagnostics {
     {
       $modver ||= '(undef)';
       $out .= "${prefix}module installed: $module, version $modver\n";
+    } elsif (my $load_error = load_error($module, $@)) {
+      $out .= "${prefix}module failed to load: $module ($load_error)\n";
     } else {
       $out .= "${prefix}module not installed: $module ('require' failed)\n";
     }
@@ -726,6 +728,15 @@ sub test_version {
   return ($fail == 0);
 }
 
+# the first line of the error, or nothing if the module itself is missing
+sub load_error {
+  my ($module, $error) = @_;
+  (my $file = "$module.pm") =~ s{::}{/}g;
+  return if $error =~ /^Can't locate \Q$file\E in /;
+  my ($line) = $error =~ /(\S.*)/;
+  return $line;
+}
+
 sub try_module {
   my ($required, $moddef, $summref) = @_;
 
@@ -735,17 +746,13 @@ sub try_module {
   my $version_meets_recommended = 0;
   my $required_version = $moddef->{version};
   my $recommended_version = $moddef->{recommended_min_version};
+  my $load_error;
 
   if (eval "use $moddef->{module} $required_version; 1") {
     $installed = 1;  $version_meets_required = 1;
   } else {
-    my $eval_stat;
-    if (eval "use $moddef->{module}; 1") {
-      $installed = 1;
-    } else {
-      $eval_stat = $@ ne '' ? $@ : "errno=$!";  chomp $eval_stat;
-    # dbg("dependency: $eval_stat");
-    };
+    $load_error = load_error($moddef->{module}, $@);
+    $installed = 1  if eval "use $moddef->{module}; 1";
   }
 
   if ($installed) {
@@ -758,7 +765,9 @@ sub try_module {
   }
 
   my $errtype;
-  if (!$installed) {
+  if (!$installed && $load_error) {
+    $errtype = "is installed, but failed to load:\n$load_error";
+  } elsif (!$installed) {
     $errtype = "is not installed";
     if ($required_version || $recommended_version) {
       $errtype .= ",\n";
@@ -796,7 +805,7 @@ sub try_module {
       $EXIT_STATUS++;
       warn "\aERROR: the required $pretty_name module $errtype\n";
       if (!$installed) {
-        $$summref .= "REQUIRED module missing: $pretty_name\n";
+        $$summref .= "REQUIRED module ".($load_error ? "failed to load" : "missing").": $pretty_name\n";
       } elsif (!$version_meets_required) {
         $$summref .= "REQUIRED module out of date: $pretty_name\n";
       } else {
@@ -807,7 +816,7 @@ sub try_module {
       $WARNINGS++;
       print "NOTE: the optional $pretty_name module $errtype\n";
       if (!$installed) {
-        $$summref .= "optional module missing: $pretty_name\n";
+        $$summref .= "optional module ".($load_error ? "failed to load" : "missing").": $pretty_name\n";
       } elsif (!$version_meets_required) {
         $$summref .= "optional module out of date: $pretty_name\n";
       } else {

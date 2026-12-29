@@ -226,6 +226,9 @@ sub new {                       # constructor: register the eval rule
   $self->{conf}          = $main->{conf};
   $self->{factor}        = $main->{conf}->{txrep_factor};
   $self->register_eval_rule("check_senders_reputation", $Mail::SpamAssassin::Conf::TYPE_HEAD_EVALS);
+  # learn after Bayes, which first makes every plugin forget a message that
+  # it has learned as the opposite class
+  $self->register_method_priority("learn_message", 1);
   $self->set_config($main->{conf});
 
   # only the default conf loaded here, do nothing here requiring
@@ -454,6 +457,12 @@ When enabled, an additional record in the reputation database will be created
 to avoid false score adjustments due to repeated scanning of the same message,
 and to allow proper relearning of messages that were either previously wrongly
 learned, or need to be relearned after modifying the learn penalty or bonus.
+
+The DKIM signer or SPF pass that a scan found is recorded too, and which
+relay's IP address it used when the message passed more than one. sa-learn
+does no DKIM or SPF checks, and does not know the score of the scan, by which
+the relay is chosen. It uses what is recorded to change the same reputations
+as the scan did.
 
 =cut
 
@@ -1215,9 +1224,9 @@ Maximum TxRep score, used to limit TxRep score adjustments.
 ###########################################################################
 sub _message {
 ###########################################################################
-  my ($self, $value, $msg) = @_;
-  print "SpamAssassin TxRep: $value\n" if ($msg);
-  dbg("TxRep: $value");
+  my ($self, $cli_p, $msg) = @_;
+  print "SpamAssassin TxRep: $msg\n" if ($cli_p);
+  dbg("TxRep: $msg");
 }
 
 
@@ -1253,6 +1262,8 @@ sub _fn_envelope {
     $sign =~ s/^.*,//g;
     $id   =~ s/,.*$//g;
   }
+  # a scan stores the SPF tag with the domain (bug 7764)
+  $sign .= "-$1"  if defined $sign && $sign eq 'spf' && $id =~ /([^@]+)$/;
 
   # simplified regex used for IP detection (possible FP at a domain is not critical)
   if ($id !~ /\./ && $self->{conf}->{txrep_weight_helo}) 
@@ -1305,8 +1316,13 @@ DKIM signing domain or the tag 'spf' after the ID in the following way:
  spamassassin --add-addr-to-blocklist=spamming.biz,spf
  spamassassin --add-addr-to-welcomelist=friend@good.org,good.org
 
+The tag 'spf' stands for an SPF pass of the domain in the ID. For an envelope
+sender in another domain, append 'spf-' and that domain:
+
+ spamassassin --add-addr-to-welcomelist=friend@good.org,spf-bounce.example.com
+
 When a message contains both a DKIM signature and an SPF pass, the DKIM
-signature takes the priority, so the record bound to the 'spf' tag won't 
+signature takes the priority, so a record bound to an SPF pass won't
 be checked. Only email addresses and domains can be bound to DKIM or SPF.
 Records of IP addresses and HELO names are always without DKIM/SPF.
 
@@ -1404,7 +1420,7 @@ sub check_senders_reputation {
   $domain =~ s/^.+@//;
 
   # Find the last untrusted relay and populate helo and original IP
-  my ($origip, $helo);
+  my ($origip, $helo, $lowip, $highip);
   if (defined $pms->{relays_trusted} || defined $pms->{relays_untrusted}) {
     my $trusteds = @{$pms->{relays_trusted}};
     foreach my $rly ( @{$pms->{relays_trusted}}, @{$pms->{relays_untrusted}} ) {
@@ -1432,8 +1448,25 @@ sub check_senders_reputation {
 	# at low spam scores (<2) ignore trusted/untrusted
 	# set IP to 127.0.0.1 for any internal IP, so that it can be distinguished from none (AWL bug 6357)
 	if ((--$trusteds >=  0 || $msgscore<2) && !$msg_id && $rly->{id})            {$msg_id = $rly->{id};}
-	if (($trusteds   >= -1 || $msgscore<2) && !$rly->{ip_private} && $rly->{ip}) {$origip = $rly->{ip};}
-	if ( $trusteds   >=  0     && !$origip &&  $rly->{ip_private} && $rly->{ip}) {$origip = '127.0.0.1';}
+	if (!$rly->{ip_private} && $rly->{ip}) {
+	    $lowip  = $rly->{ip};
+	    $highip = $rly->{ip} if $trusteds >= -1;
+	} elsif ($trusteds >= 0 && $rly->{ip}) {
+	    $lowip  ||= '127.0.0.1';
+	    $highip ||= '127.0.0.1';
+	}
+    }
+    $origip = $msgscore<2 ? $lowip : $highip;
+  }
+
+  # only a scan has DKIM and SPF results and the score that chose the relay,
+  # get those stored for the message
+  my $signer;
+  if (($self->{learning} || $self->{forgetting}) && $self->{conf}->{txrep_track_messages} && $msg_id) {
+    $signer = $self->message_signer($msg_id);
+    if (defined $signer && $signer =~ s/^ip=(\S+) ?//) {
+      $origip = $1 eq 'none' ? undef : $1;
+      dbg("TxRep: relay used by the scan: $1");
     }
   }
 
@@ -1447,7 +1480,7 @@ sub check_senders_reputation {
                 # when only scanned (count=1), go ahead with normal rep scan
                 if ($self->count() > 1) {
                     $self->{last_pms} = $pms;                   # cache the pmstatus
-                    $self->forget_message($pms->{msg},$msg_id); # sub reentrance OK
+                    $self->forget_message({msg => $pms->{msg}, id => $msg_id}); # sub reentrance OK
                 }
             } elsif ($self->{forgetting}) {
                 $msgscore = $msg_rep;   # forget the old stored score instead of the one got now
@@ -1507,15 +1540,21 @@ sub check_senders_reputation {
   if ($signedby) {
     $ip       = undef;
     $domain   = $signedby;
+    $signer   = 'dkim-'.$signedby;
   } elsif ($pms->{spf_pass} && $self->{conf}->{txrep_spf} && defined $pms->{spf_sender}) {
     $ip       = undef;
     $spf_domain = $pms->{spf_sender};
     $spf_domain =~ s/^.+@//;
-    $signedby   = 'spf-'.$spf_domain;
+    $signer = $signedby = 'spf-'.$spf_domain;
     dbg("TxRep: email signed by spf domain $spf_domain");
   } elsif ($pms->{spf_pass} && $self->{conf}->{txrep_spf}) {
     $ip       = undef;
-    $signedby = 'spf';
+    $signer = $signedby = 'spf';
+  } elsif ($signer) {
+    dbg("TxRep: signer stored by the scan: $signer");
+    $ip       = undef;
+    $signedby = $signer;
+    $domain   = $signedby if $signedby =~ s/^dkim-//;
   }
 
   my $totalweight      = 0;
@@ -1549,7 +1588,7 @@ sub check_senders_reputation {
         $delta = $self->{conf}->{txrep_max_score};
       }
       my $rulename = $pms->get_current_eval_rule_name();
-      $pms->got_hit($rulename, "TXREP: ", ruletype => 'eval', score => sprintf("%0.3f", $delta));
+      $pms->got_hit($rulename, "TXREP: ", ruletype => 'eval', score => sprintf("%0.3f", $delta)) if defined $rulename;
     }
     $msgscore += $delta;
     if (defined $pms->{score}) {
@@ -1559,6 +1598,12 @@ sub check_senders_reputation {
   # Track message ID
   if ($self->{conf}->{txrep_track_messages} && $msg_id) {
     $self->check_reputations($pms, 'MSG_ID', $msg_id, undef, $date, $msgscore);
+    # keep it when the message is forgotten too, to learn it again as another class
+    # a scan that has nothing to store removes an old one
+    my @stored = $signer ? $signer : ();
+    unshift(@stored, 'ip='.($origip || 'none')) if ($lowip || '') ne ($highip || '');
+    $self->message_signer($msg_id, @stored ? join(' ', @stored) : undef)
+      if @stored || !($self->{learning} || $self->{forgetting});
   }
   # Close any open resources
   if (!defined $self->{txKeepStoreTied}) {
@@ -1740,6 +1785,28 @@ sub check_reputation {
   return ($weight || 0) * ($delta || 0);
 }
 
+
+
+###########################################################################
+sub message_signer {      # get, or with a second argument set, the signer
+###########################################################################
+  my ($self, $msg_id, @signer) = @_;
+
+  return unless $self->open_storages();
+  my $addr = $self->pack_addr($msg_id);
+  my @storages = $self->{conf}->{txrep_user2global_ratio} && $self->{user_storage} != $self->{global_storage}
+    ? ($self->{user_storage}, $self->{global_storage}) : ($self->{default_storage});
+
+  foreach my $storage (grep { defined } @storages) {
+    if (@signer) {
+      $storage->set_signer($addr, @signer);
+    } else {
+      my $signer = $storage->get_signer($addr);
+      return $signer if defined $signer;
+    }
+  }
+  return;
+}
 
 
 #--------------------------------------------------------------------------
@@ -2050,12 +2117,43 @@ sub learner_new {
 
 
 ######################################################### plugin hook #####
+sub check_start {
+###########################################################################
+  my ($self) = @_;
+
+  # a skipped learn or a check that died must not carry over to this message
+  $self->{last_pms} = $self->{autolearn} = undef;
+  $self->{learning} = $self->{forgetting} = undef;
+  $self->finish();
+  return 1;
+}
+
+
+######################################################### plugin hook #####
 sub autolearn {
 ###########################################################################
   my ($self, $params) = @_;
 
   $self->{last_pms} = $params->{permsgstatus};
   return $self->{autolearn} = 1;
+}
+
+
+###########################################################################
+sub _learn_pms {
+###########################################################################
+  my ($self, $msg) = @_;
+
+  # the scan from the autolearn hook, only for the message it checked
+  my $pms = $self->{last_pms};
+  if (!$pms || !$pms->{msg} || $pms->{msg} != $msg) {
+    $self->{last_pms} = $self->{autolearn} = undef;
+    $pms = Mail::SpamAssassin::PerMsgStatus->new($self->{main}, $msg);
+  }
+  if (!defined $pms->{relays_internal} && !defined $pms->{relays_external}) {
+    $pms->extract_message_metadata();
+  }
+  return $pms;
 }
 
 
@@ -2066,10 +2164,7 @@ sub learn_message {
   return 0 unless (defined $params->{isspam});
 
   dbg("TxRep: learning a message");
-  my $pms = ($self->{last_pms})? $self->{last_pms} : Mail::SpamAssassin::PerMsgStatus->new($self->{main}, $params->{msg});
-  if (!defined $pms->{relays_internal} && !defined $pms->{relays_external}) {
-    $pms->extract_message_metadata();
-  }
+  my $pms = $self->_learn_pms($params->{msg});
 
   if ($params->{isspam})
         {$self->{learning} =      $self->{conf}->{txrep_learn_penalty};}
@@ -2086,7 +2181,7 @@ sub forget_message {
 ###########################################################################
   my ($self, $params) = @_;
   return 0 unless ($self->{conf}->{use_txrep});
-  my $pms = ($self->{last_pms})? $self->{last_pms} : Mail::SpamAssassin::PerMsgStatus->new($self->{main}, $params->{msg});
+  my $pms = $self->_learn_pms($params->{msg});
 
   dbg("TxRep: forgetting a message");
   $self->{forgetting} = 1;

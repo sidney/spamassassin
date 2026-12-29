@@ -245,7 +245,9 @@ sub _read_configfile {
         #lines that start with pound are comments
         next if(/^\s*\#/);
 
-        @phtank_ln = split(/,/, $_);
+        s/\r$//;
+
+        @phtank_ln = _parse_csv_line($_);
         $self->_add_uri($phtank_ln[1], "PhishTank");
     }
 
@@ -264,11 +266,12 @@ sub _read_configfile {
         #lines that start with pound are comments
         next if(/^\s*\#/);
 
+        s/\r$//;
+
 	# CSV: Date,Score,URL,IP
-        @phstats_ln = split(/,/, $_);
+        # URLs can contain commas inside quoted fields
+        @phstats_ln = _parse_csv_line($_);
         next if (not defined $phstats_ln[1] or not defined $phstats_ln[2]);
-        $phstats_ln[1] =~ s/\"//g;
-        $phstats_ln[2] =~ s/\"//g;
 	if ( $conf->{phishing_phishstats_minscore} >= $phstats_ln[1] ) {
 	  next;
 	}
@@ -295,6 +298,22 @@ sub _read_configfile {
                 : die "error reading config file: $!";
     close(F) or die "error closing config file: $!";
   }
+}
+
+# Split a CSV line into fields, honouring double quoted fields
+# that may contain commas
+sub _parse_csv_line {
+    my ($line) = @_;
+    my @fields;
+
+    return @fields unless defined $line;
+    while ($line =~ /\G(?:"((?:[^"]|"")*)"|([^,]*))(,|$)/gc) {
+        my $field = defined $1 ? $1 : $2;
+        $field =~ s/""/"/g if defined $1;
+        push @fields, $field;
+        last if $3 eq '';
+    }
+    return @fields;
 }
 
 sub _add_uri {
@@ -327,7 +346,8 @@ sub check_phishing {
 
   my $uris = $pms->get_uri_detail_list();
   my $rulename = $pms->get_current_eval_rule_name();
-  while (my($uri, $info) = each %{$uris}) {
+  foreach my $uri (keys %{$uris}) {
+    my $info = $uris->{$uri};
     # we want to skip mailto: uris
     next if ($uri =~ /^mailto:/i);
 
@@ -335,15 +355,17 @@ sub check_phishing {
     next unless ($info->{hosts});
     next unless ($uri);
     if (($info->{types}->{a}) || ($info->{types}->{parsed})) {
-      # check url
-      $stripped_cluri = $uri;
-      $stripped_cluri =~ s/\?.*// if $phishing_uri_noparam;
-      if ( exists $self->{PHISHING}->{$stripped_cluri} ) {
-        $domain = $self->{main}->{registryboundaries}->uri_to_domain($uri);
-        $feedname = $self->{PHISHING}->{$stripped_cluri}->{phishinfo}->{$domain}[0];
-        dbg("HIT! $domain [$stripped_cluri] found in $feedname feed");
-        $pms->test_log("$feedname ($domain)", $rulename);
-        return 1;
+      # check url, as written and canonicalized
+      foreach my $cluri (@{$info->{cleaned} || [$uri]}) {
+        $stripped_cluri = $cluri;
+        $stripped_cluri =~ s/\?.*// if $phishing_uri_noparam;
+        if ( exists $self->{PHISHING}->{$stripped_cluri} ) {
+          $domain = $self->{main}->{registryboundaries}->uri_to_domain($cluri);
+          $feedname = $self->{PHISHING}->{$stripped_cluri}->{phishinfo}->{$domain}[0];
+          dbg("HIT! $domain [$stripped_cluri] found in $feedname feed");
+          $pms->test_log("$feedname ($domain)", $rulename);
+          return 1;
+        }
       }
     }
   }

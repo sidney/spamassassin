@@ -170,7 +170,7 @@ sub html_end {
 
   # <a> start tags record anchor text under $self->{uri}->{HREF} after
   # push_uri() has run, also for an href that push_uri() did not store
-  # because of MAX_URI_COUNT.  Drop such entries.
+  # because of the limits.  Drop such entries.
   if ($self->{uri_count_truncated}) {
     for my $u (keys %{$self->{uri}}) {
       delete $self->{uri}->{$u}
@@ -197,7 +197,7 @@ sub html_end {
   # Turn each buffered <script> body into a {type,data} pseudo-part and add it to
   # data_parts, alongside the inline data: URIs collected by add_data_uri.  Both
   # are "typed content the parser found that the framework should dispatch", so
-  # they share one list: the JavaScript handler picks up text/javascript, an
+  # they share one list: the Script handler picks up text/javascript, an
   # image handler picks up image/*, application/ld+json goes nowhere, etc.
   if (ref $self->{script_buf} eq 'HASH') {
     for my $type (sort keys %{ $self->{script_buf} }) {
@@ -363,7 +363,7 @@ sub parse {
       $err =~ s/\s+/ /gs; $err =~ s/(.*) at .*/$1/s;
       info("message: HTML::Parser warning: $err");
     };
-    $self->SUPER::parse($text);
+    $self->SUPER::parse(limit_unclosed_tags($text));
   };
 
   # bug 7437: deal gracefully with HTML::Parser misbehavior on unclosed <style> and <script> tags
@@ -374,6 +374,22 @@ sub parse {
   $self->SUPER::eof;
 
   return $self->{text};
+}
+
+# After <title>, <style> or <script>, HTML::Parser searches for the end tag.
+# When there is none, eof() parses the text behind the tag again.  It does so
+# for each such tag.  Rename these tags after the first ten, <title> to
+# <title->, so that they are ordinary tags and keep their attributes.
+sub limit_unclosed_tags {
+  my ($text) = @_;
+  for my $tag (qw(title style script)) {
+    my $end = $text =~ m{^.*</$tag[ \t\r\n\x0b\f]*>}siaa ? $+[0] : 0;
+    my $rest = substr($text, $end);
+    my $n = 0;
+    $rest =~ s/(<$tag)(?![\w:.-])/$n++ < 10 ? $1 : "$1-"/giaae;
+    substr($text, $end) = $rest  if $n > 10;
+  }
+  return $text;
 }
 
 sub html_tag {
@@ -414,7 +430,7 @@ sub html_tag {
       $self->html_tests($tag, $attr, $num);
       # Remember the declared type of the <script> we are entering, so its body
       # (collected in html_text) is emitted as a sub-part of that type and the
-      # handler framework dispatches it correctly: text/javascript -> JavaScript
+      # handler framework dispatches it correctly: text/javascript -> Script
       # handler; application/ld+json and other data types -> their own handler
       # (or nowhere).  Per the HTML spec a missing/empty type (or "module") is
       # JavaScript, for which text/javascript is the canonical type.
@@ -470,14 +486,22 @@ sub push_uri {
     $target = target_uri($self->{base_href} || "", $uri);
     # skip things like <iframe src="" ...>
     return if $target eq '';
+    # a relative link can be longer with its base
+    if (length $target > MAX_URI_LENGTH) {
+      $self->{uri_truncated} = 1;
+      $target = substr $target, 0, MAX_URI_LENGTH;
+    }
   }
 
-  # bound the number of distinct URIs collected from one HTML part
+  # bound the number and total length of distinct URIs collected from one HTML
+  # part; an inline image is not a link
   # (count what is actually stored: the target, not the raw attribute)
   if (!($self->{uri}->{$target} && exists $self->{uri}->{$target}->{types})) {
     my $host = $target =~ m{^[a-z][a-z0-9+.-]*://(?:[^/?#\@]*\@)?([^/?#:]+)}i
                  ? lc $1 : undef;
-    if (++$self->{uri_count} > MAX_URI_COUNT) {
+    $self->{uri_length} += length $target  if $target !~ /^data:/i;
+    if (++$self->{uri_count} > MAX_URI_COUNT ||
+        ($self->{uri_length} || 0) > MAX_URI_TOTAL_LENGTH) {
       # Over the cap, still take the first link to a host not seen yet (at
       # most MAX_URI_COUNT/4 more): 2000 links to one harmless host must
       # not hide the one that matters.
@@ -501,7 +525,7 @@ sub push_uri {
 # type so callers can build a pseudo MIME part for it.  Collects ANY declared
 # type -- the caller (Handler::HTML) emits each as a sub-part of that type, which
 # the framework dispatches to the right handler (image/* -> image handler,
-# text/html -> html handler, text/javascript -> JavaScript handler, ...).
+# text/html -> html handler, text/javascript -> Script handler, ...).
 #   data:[<mediatype>][;base64],<data>
 sub add_data_uri {
   my ($self, $uri) = @_;
@@ -622,12 +646,12 @@ sub html_uri {
       if ($uri =~ m@^(?:https?|ftp):/{0,2}@i) {
 	# remove trailing filename, if any; base URIs can have the
 	# form of "http://foo.com/index.html"
-	$uri =~ s@^([a-z]+:/{0,2}[^/]+/.*?)[^/\.]+\.[^/\.]{2,4}$@$1@i;
+	$uri =~ s@^([a-z]+:/{0,2}[^/]+/(?:.*[/.])?)[^/.]+\.[^/.]{2,4}$@$1@i;
 
 	# Make sure it ends in a slash
 	$uri .= "/" unless $uri =~ m@/$@;
         utf8::encode($uri) if $self->{SA_encode_results};
-	$self->{base_href} = $uri;
+	$self->{base_href} = _parse_base($uri);
       }
     }
   }
@@ -639,7 +663,8 @@ sub html_uri {
   {
       my $uri = $attr->{content};
       $uri =~ s/^.*\burl\s*=\s*//i;
-      $uri =~ s/\s*;.*//i;
+      # where a start fails, so does every later start in the same blank run
+      $uri =~ s/\s*+(?:;.*|(*SKIP)(*FAIL))//i;
       $self->push_uri($tag, $uri);
   }
 }
@@ -762,8 +787,9 @@ sub text_style {
             my $value = lc($2);
 
             if ($value eq 'currentcolor') {
-              # inherit color from parent foreground
-              $new{$whcolor} = $self->{text_style}[-1]->{fgcolor};
+              # inherit color from parent foreground (a background is set after the loop)
+              $new{$whcolor} = $whcolor eq 'bgcolor' ? undef
+                : $self->{text_style}[-1]->{fgcolor};
             } elsif ($value ne 'inherit') {
               eval {
                 $new{$whcolor} = Mail::SpamAssassin::HTML::Color->new($value);
@@ -782,8 +808,7 @@ sub text_style {
             # loop through values in the bottom layer and look for valid colors
             for my $value (@{$layers->[-1]}) {
               if (lc($value) eq 'currentcolor') {
-                # inherit color from parent foreground
-                $new{bgcolor} = $self->{text_style}[-1]->{fgcolor};
+                $new{bgcolor} = undef;  # set after the loop
                 last;
               }
               my $color = eval { Mail::SpamAssassin::HTML::Color->new($value) };
@@ -801,11 +826,21 @@ sub text_style {
               $self->put_results(font_invalid_size => 1);
             }
           }
-	  elsif (/^\s*([a-z_-]+)\s*:\s*(\S.*?)\s*$/i) {
-	    # "display: none", "visibility: hidden", etc.
-	    $new{'style_'.lc($1)} = lc($2);
+	  elsif (/^\s*(display|visibility|position|left|top|transform)\s*:\s*(\S.*?)\s*$/i) {
+	    # only the properties that are read: each open tag inherits them
+	    my ($prop, $value) = (lc($1), lc($2));
+	    # tested here, once, as html_font_invisible() runs for every text chunk
+	    if ($prop eq 'transform') {
+	      $new{transform_hidden} = css_transform_hidden($value);
+	    } elsif ($prop eq 'left' || $prop eq 'top') {
+	      $new{$prop.'_hidden'} = css_offset_hidden($value);
+	    } else {
+	      $new{"style_$prop"} = $value;
+	    }
 	  }
 	}
+	# for a currentColor background, copy the new text color: blend() changes the object
+	$new{bgcolor} //= bless [ @{$new{fgcolor}} ], ref $new{fgcolor};
       }
       else {
         # attribute is probably okay
@@ -851,8 +886,7 @@ sub parse_css_background {
   my @tokens;
   my @stack;
   my ($state,$token) = (0,'');
-  for (my $i=0;$i < length($background);$i++) {
-    my $ch = substr($background, $i, 1);
+  for my $ch (split(//, $background)) {
     if ($state == 0) {
       if ($ch eq ' ') {
         push @tokens, $token if $token ne '';
@@ -971,6 +1005,26 @@ sub parse_font_size {
   die "Invalid font size: $size";
 }
 
+# Returns true if a CSS transform value scales an axis to 0.
+sub css_transform_hidden {
+  my ($transform) = @_;
+
+  # Linear time: no try may scan to the end of the value, so cut it after
+  # its last ")" and stop a first argument at "(".
+  $transform = substr($transform, 0, rindex($transform, ')') + 1);
+  return 1 if $transform =~ /\bscale[xy]?\(\s*0(?:\.0+)?(?:%|[a-z]+)?(?:[,\s][^)]*)?\)/i;
+  return 1 if $transform =~ /\bscale\([^,()]++,\s*0(?:\.0+)?(?:%|[a-z]+)?\s*\)/i;
+  return 0;
+}
+
+# Returns true if a CSS left or top value puts an element far off-screen.
+sub css_offset_hidden {
+  my ($offset) = @_;
+
+  return $offset =~ /^\s*(-\d+(?:\.\d+)?)\s*+(?:px|pt|em|rem|ex|%)?\s*$/i
+    && $1 <= -1000;
+}
+
 sub html_font_invisible {
   my ($self, $text) = @_;
 
@@ -979,7 +1033,6 @@ sub html_font_invisible {
   my $font_size = $self->{text_style}[-1]->{'font_size'};
   my $display = $self->{text_style}[-1]->{style_display};
   my $visibility = $self->{text_style}[-1]->{style_visibility};
-  my $transform = $self->{text_style}[-1]->{style_transform};
   my $position = $self->{text_style}[-1]->{style_position};
 
   # size too small
@@ -988,34 +1041,27 @@ sub html_font_invisible {
   }
 
   # <span style="display: none">
-  if ($display && lc $display eq 'none') {
+  if ($display && $display eq 'none') {
     return 1;
   }
 
   # <span style="visibility: hidden">
-  if ($visibility && lc $visibility eq 'hidden') {
+  if ($visibility && $visibility eq 'hidden') {
     return 1;
   }
 
   # <span style="transform: scale(0)"> — any axis scaled to 0 collapses the element
-  if ($transform && $transform =~ /\bscale[xy]?\(\s*0(?:\.0+)?(?:%|[a-z]+)?(?:[,\s][^)]*)?\)/i) {
-    return 1;
-  }
-  if ($transform && $transform =~ /\bscale\([^,)]++,\s*0(?:\.0+)?(?:%|[a-z]+)?\s*\)/i) {
+  if ($self->{text_style}[-1]->{transform_hidden}) {
     return 1;
   }
 
   # <div style="position: absolute; left: -9999px"> — element positioned far off-screen
   # Only left/top are reliable: negative bottom pushes down (scrollable),
   # negative right pushes past the right edge (may be visible on wide viewports)
-  if ($position && $position =~ /^(?:absolute|fixed)\b/i) {
-    for my $prop (qw( style_left style_top )) {
-      my $val = $self->{text_style}[-1]->{$prop};
-      next unless defined $val;
-      if ($val =~ /^\s*(-\d+(?:\.\d+)?)\s*+(?:px|pt|em|rem|ex|%)?\s*$/i) {
-        return 1 if $1 <= -1000;
-      }
-    }
+  if ($position && $position =~ /^(?:absolute|fixed)\b/i
+      && ($self->{text_style}[-1]->{left_hidden}
+          || $self->{text_style}[-1]->{top_hidden})) {
+    return 1;
   }
 
   # low-contrast text
@@ -1090,7 +1136,8 @@ sub html_tests {
     push(@{$self->{uri}->{$uri}->{anchor_text}}, '');
     push(@{$self->{anchor}}, '');
     # keep track of nested anchors (max depth 10)
-    push(@{$self->{anchor_refs}}, \($self->{uri}->{$uri}->{anchor_text}->[-1])) if @{$self->{anchor_refs}} < 10;
+    shift(@{$self->{anchor_refs}}) if @{$self->{anchor_refs}} >= 10;
+    push(@{$self->{anchor_refs}}, \($self->{uri}->{$uri}->{anchor_text}->[-1]));
   }
   if ($tag eq "title") {
     $self->{title_index}++;
@@ -1116,7 +1163,7 @@ sub html_tests {
 #       * on* event-handler attributes (onclick, onload, onerror, ...)
 #       * any attribute value starting with "javascript:" (the code after it)
 #     At eof all text/javascript buffer is folded into a single synthetic part
-#     (see finish()) that the framework dispatches to the JavaScript handler, so
+#     (see finish()) that the framework dispatches to the Script handler, so
 #     script rules see attribute JS and <script> bodies together.
 #   - inline data: URIs -> add_data_uri(), which stashes a {type,data} part so
 #     the caller can emit it as a sub-part of its declared type (image/*,
@@ -1174,7 +1221,7 @@ sub html_text {
     # Buffer the <script> body under its declared type (set in html_tag; default
     # text/javascript).  At eof these are turned into {type,data} sub-parts (see
     # the data_parts handling in finish()), which the framework dispatches -- JS
-    # to the JavaScript handler, application/ld+json etc. elsewhere.  The text is
+    # to the Script handler, application/ld+json etc. elsewhere.  The text is
     # suppressed from the rendered body either way.
     my $type = $self->{script_type} || 'text/javascript';
     $self->{script_buf}{$type} .= $text;
@@ -1184,22 +1231,23 @@ sub html_text {
     return;
   }
 
+  # treat NBSP as a space, except in the rendered text
+  my $nbsp = $self->{SA_character_semantics_input} && !$self->{SA_encode_results}
+    ? "\xa0" : "\xc2\xa0";
+  (my $plain = $text) =~ s/$nbsp/ /g;
+
   # text that is part of body and also stored separately
   if (exists $self->{inside}{a} && $self->{inside}{a} > 0) {
-    $$_ .= $text for (@{$self->{anchor_refs}});
-    $self->{anchor}->[-1] .= $text;
+    $$_ .= $plain for (@{$self->{anchor_refs}});
+    $self->{anchor}->[-1] .= $plain;
   }
   if (exists $self->{inside}{title} && $self->{inside}{title} > 0) {
-    $self->{title}->[$self->{title_index}] .= $text;
+    $self->{title}->[$self->{title_index}] .= $plain;
   }
 
   my $invisible_for_bayes = 0;
 
-  # NBSP:  UTF-8: C2 A0, ISO-8859-*: A0
-  # Bug 7374 - regex recursion limit exceeded
-  #if ($text !~ /^(?:[ \t\n\r\f\x0b]|\xc2\xa0)*\z/s) {
-  # .. alternative way, remove from string and see if there's anything left
-  if (do {(my $tmp = $text) =~ s/(?:[ \t\n\r\f\x0b]|\xc2\xa0)//gs; length($tmp)}) {
+  if ($plain =~ /[^ \t\n\r\f\x0b]/) {
     $invisible_for_bayes = $self->html_font_invisible($text);
   }
 
@@ -1299,23 +1347,32 @@ sub _parse_uri {
   return %u;
 }
 
+# $output is an optional resolved path that comes before $input
 sub _remove_dot_segments {
-  my ($input) = @_;
-  my $output = "";
+  my ($input, $output) = @_;
+  $output = "" if !defined $output;
+  return $output if !$input;
 
-  $input =~ s@^(?:\.\.?/)@/@;
+  $input =~ s@^\.\.?/@/@;
+  # a dot segment at the end leaves a slash
+  $input =~ s@(/\.\.?)$@$1/@;
 
-  while ($input) {
-    if ($input =~ s@^/\.(?:$|/)@/@) {
+  my @segments;
+  foreach my $segment (split(m@(?=/)@, $input)) {
+    if ($segment eq "/..") {
+      if (@segments) {
+	pop @segments;
+      }
+      else {
+	my $slash = rindex($output, "/");
+	$output = $slash < 0 ? "" : substr($output, 0, $slash);
+      }
     }
-    elsif ($input =~ s@^/\.\.(?:$|/)@/@) {
-      $output =~ s@/?[^/]*$@@;
-    }
-    elsif ($input =~ s@(/?[^/]*)@@) {
-      $output .= $1;
+    elsif ($segment ne "/.") {
+      push @segments, $segment;
     }
   }
-  return $output;
+  return $output . join("", @segments);
 }
 
 sub _merge_uri {
@@ -1335,11 +1392,25 @@ sub _merge_uri {
   }
 }
 
+# parse a base URI and resolve its directory once for all relative URIs
+sub _parse_base {
+  my ($uri) = @_;
+
+  my %base = _parse_uri($uri);
+  my $dir = _merge_uri($base{authority}, $base{path}, "");
+  if ($dir ne "") {
+    $base{dir} = _remove_dot_segments($dir);
+    chop $base{dir};		# the last slash
+  }
+  return \%base;
+}
+
+# $base is a URI or the result of _parse_base()
 sub target_uri {
   my ($base, $r) = @_;
 
   my %r = _parse_uri($r);	# parsed relative URI
-  my %base = _parse_uri($base);	# parsed base URI
+  my %base = %{ ref $base ? $base : _parse_base($base) };
   my %t;			# generated temporary URI
 
   if ((not URI_STRICT) and
@@ -1376,8 +1447,9 @@ sub target_uri {
 	  $t{path} = _remove_dot_segments($r{path});
 	}
 	else {
-	  $t{path} = _merge_uri($base{authority}, $base{path}, $r{path});
-	  $t{path} = _remove_dot_segments($t{path});
+	  $t{path} = defined $base{dir} ?
+	    _remove_dot_segments("/" . $r{path}, $base{dir}) :
+	    _remove_dot_segments($r{path});
 	}
 	$t{query} = $r{query};
       }

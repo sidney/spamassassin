@@ -43,8 +43,15 @@ BEGIN {
   @SA_VARS = qw(
 	MBX_SEPARATOR
 	MAX_BODY_LINE_LENGTH MAX_HEADER_KEY_LENGTH MAX_HEADER_VALUE_LENGTH
-	MAX_HEADER_LENGTH ARITH_EXPRESSION_LEXER AI_TIME_UNKNOWN
-	CHARSETS_LIKELY_TO_FP_AS_CAPS MAX_URI_LENGTH MAX_URI_COUNT RULENAME_RE IS_RULENAME
+	MAX_HEADER_LENGTH MAX_RELAY_FIELD_LENGTH
+	ARITH_EXPRESSION_LEXER AI_TIME_UNKNOWN
+	CHARSETS_LIKELY_TO_FP_AS_CAPS MAX_URI_LENGTH MAX_URI_COUNT MAX_URI_NESTING
+	MAX_URI_TOTAL_LENGTH
+	MAX_PDF_TEXT_LENGTH MAX_ZIP_HEADERS
+	MAX_URIDNSBL_NS_RECORDS MAX_URIDNSBL_NS_ADDRESSES
+	MAX_URIDNSBL_HOST_ADDRESSES MAX_URIDNSBL_ANSWER_RECORDS
+	MAX_ASKDNS_TAG_VALUES MAX_ADSP_DOMAINS MAX_DKIM_WELCOMELIST_AUTHORS
+	RULENAME_RE IS_RULENAME
 	META_RULES_MATCHING_RE
   );
 
@@ -379,6 +386,8 @@ use constant MAX_HEADER_KEY_LENGTH => 256;
 use constant MAX_HEADER_VALUE_LENGTH => 8192;
 # maximum byte length of entire header
 use constant MAX_HEADER_LENGTH => 65536;
+# maximum byte length of a relay field taken from a Received header
+use constant MAX_RELAY_FIELD_LENGTH => 255;
 
 # maximum byte length of any given URI
 use constant MAX_URI_LENGTH => 8192;
@@ -386,6 +395,45 @@ use constant MAX_URI_LENGTH => 8192;
 # maximum number of distinct URIs collected per HTML part and per message;
 # every URI is canonicalized and run through all uri rules and plugins
 use constant MAX_URI_COUNT => 2000;
+
+# maximum total length of the distinct URIs collected per HTML part; per message
+# it is the total for the cleaned forms of the URIs, which the uri rules run on;
+# a long <base href> makes a long URI of each short link
+use constant MAX_URI_TOTAL_LENGTH => 512000;
+
+# maximum levels of URIs nested inside a URI (redirectors) that
+# uri_list_canonicalize follows
+use constant MAX_URI_NESTING => 10;
+
+# maximum bytes of text taken from pdftotext for all the PDFs of a message
+use constant MAX_PDF_TEXT_LENGTH => 1000000;
+
+# maximum zip headers, two or three for each file, in an archive that the
+# Archive handler opens; Archive::Zip makes an object for each one it reads
+use constant MAX_ZIP_HEADERS => 10000;
+
+# maximum NS records of a domain that URIDNSBL follows
+use constant MAX_URIDNSBL_NS_RECORDS => 8;
+
+# maximum addresses of a name server that URIDNSBL looks up in DNS blocklists
+use constant MAX_URIDNSBL_NS_ADDRESSES => 4;
+
+# maximum addresses of a link's own host that URIDNSBL looks up
+use constant MAX_URIDNSBL_HOST_ADDRESSES => 16;
+
+# maximum NS or A records in an answer before URIBL_LIMIT_EXCEEDED hits
+use constant MAX_URIDNSBL_ANSWER_RECORDS => 16;
+
+# maximum values of one tag, such as the author domains of a message, that
+# an AskDNS rule makes queries for
+use constant MAX_ASKDNS_TAG_VALUES => 20;
+
+# maximum author domains of a message whose ADSP the DKIM plugin looks up
+use constant MAX_ADSP_DOMAINS => 20;
+
+# a message with more author addresses is not checked against the DKIM
+# welcomelists
+use constant MAX_DKIM_WELCOMELIST_AUTHORS => 100;
 
 # used for meta rules and "if" conditionals in Conf::Parser
 use constant ARITH_EXPRESSION_LEXER => qr/(?:
@@ -413,9 +461,9 @@ use constant ARITH_EXPRESSION_LEXER => qr/(?:
 use constant AI_TIME_UNKNOWN => 0;
 
 # Charsets which use capital letters heavily in their encoded representation.
-use constant CHARSETS_LIKELY_TO_FP_AS_CAPS => qr{[-_a-z0-9]*(?:
+use constant CHARSETS_LIKELY_TO_FP_AS_CAPS => qr{(?=[-_a-z0-9]*?(?:
 	  koi|jp|jis|euc|gb|big5|isoir|cp1251|windows-1251|georgianps|pt154|tis
-	)[-_a-z0-9]*}ix;
+	))[-_a-z0-9]*+}ix;
 
 # Allowed rulename format
 use constant RULENAME_RE => qr([_a-zA-Z][_a-zA-Z0-9]{0,127});

@@ -423,7 +423,7 @@ sub _check_spf {
 
     foreach my $spf_result (@{$scanner->{authres_parsed}{spf}}) {
       my $result = lc($spf_result->{result} || '');
-      next unless $result =~ /^(pass|neutral|(?:soft)?fail|(?:temp|perm)error|none)$/;
+      next unless $result =~ /^(pass|neutral|(?:hard|soft)?fail|(?:temp|perm)error|none)$/;
       $result = 'fail' if $result eq 'hardfail';  # RFC 5451 permits this
 
       # determine identity from smtp properties
@@ -443,6 +443,9 @@ sub _check_spf {
       }
 
       $self->_set_spf_result($scanner, $identity, $result);
+      $self->_set_reused_sender($scanner, $props->{smtp}
+          ? ($props->{smtp}{mailfrom} // $props->{smtp}{mfrom}) : undef)
+        if !$identity;
       dbg("spf: re-using %s result from AuthRes plugin: %s",
           ($identity ? 'helo' : 'mfrom'), $result);
 
@@ -466,6 +469,8 @@ sub _check_spf {
     dbg("spf: ignoring any Received-SPF headers from internal hosts, by admin setting");
   } elsif ($scanner->{checked_for_received_spf_header}) {
     dbg("spf: already checked for Received-SPF headers, proceeding with DNS based checks");
+  } elsif (!defined $scanner->{relays_external}->[0]) {
+    dbg("spf: no external relay, not using any Received-SPF header");
   } else {
     $scanner->{checked_for_received_spf_header} = 1;
     dbg("spf: checking to see if the message has a Received-SPF header that we can use");
@@ -483,13 +488,11 @@ sub _check_spf {
       if ($hdr =~ /^received-spf:/i) {
 	dbg("spf: found a Received-SPF header added by an internal host: $hdr");
 
-	# http://www.openspf.org/RFC_4408#header-field
-	if ($hdr =~ /^received-spf:\s*(pass|neutral|(?:soft)?fail|(?:temp|perm)error|none)\b(?:.*\bidentity=(\S+?);?\b)?/i) {
-	  my $result = lc($1);
-
+	my ($result, $kv) = _parse_received_spf($hdr);
+	if (defined $result) {
 	  my $identity = '';	# we assume it's a mfrom check if we can't tell otherwise
-	  if (defined $2) {
-	    $identity = lc($2);
+	  if (defined $kv->{identity}) {
+	    $identity = lc($kv->{identity});
 	    if ($identity eq 'mfrom' || $identity eq 'mailfrom') {
 	      next if $scanner->{spf_checked};
 	      $identity = '';
@@ -505,6 +508,14 @@ sub _check_spf {
 	  }
 
 	  $self->_set_spf_result($scanner, $identity, $result);
+	  # RFC 7208 9.1: envelope-from is a mailbox
+	  $self->_set_reused_sender($scanner, ($kv->{'envelope-from'} // '') =~ /\@/
+	      ? $kv->{'envelope-from'} : undef) if !$identity;
+	  # is the HELO result for the last external relay?
+	  my $lasthop = $scanner->{relays_external}->[0];
+	  $scanner->{spf_helo_lasthop} = 1 if $identity &&
+	    ($kv->{'client-ip'} // '') eq $lasthop->{ip} &&
+	    lc($kv->{helo} // '') eq $lasthop->{lc_helo};
 	  dbg("spf: re-using %s result from Received-SPF header: %s",
               ($identity ? 'helo' : 'mfrom'), $result);
 
@@ -603,6 +614,7 @@ sub _check_spf {
       return;
     }
     dbg("spf: checking HELO (helo=$helo, ip=$ip)");
+    $scanner->{spf_helo_lasthop} = 1;
   } else {
     # TODO: we're supposed to use the helo domain as the sender identity (for
     # mfrom checks) if the sender is the null sender, however determining that
@@ -644,7 +656,8 @@ sub _check_spf {
 
   my $request;
   eval {
-    $request = Mail::SPF::Request->new( scope => $ishelo ? 'helo' : 'mfrom',
+    $request = Mail::SpamAssassin::Plugin::SPF::Request->new(
+			  scope         => $ishelo ? 'helo' : 'mfrom',
 			  identity      => $identity,
 			  ip_address    => $ip,
 			  helo_identity => $helo );
@@ -665,6 +678,7 @@ sub _check_spf {
     $comment = $query->authority_explanation if $query->can("authority_explanation");
     $text = $query->text;
   });
+  Mail::SpamAssassin::Plugin::SPF::Request::free_requests();
 
   if ($err) {
     chomp $err;
@@ -728,6 +742,44 @@ sub _set_spf_result {
   $scanner->{"spf_${identity}${result}"} = 1;
 }
 
+# a result reused from a header is for the envelope sender the header names;
+# one that names none is credited to no sender
+sub _set_reused_sender {
+  my ($self, $scanner, $sender) = @_;
+
+  $sender //= '';
+  $sender =~ s/^<(.*)>\z/$1/s;
+  # it can be only the domain (RFC 8601 2.7.2), keep an address in that domain
+  return if $sender =~ /^\@?([^\@]+)\z/ &&
+            ($scanner->{spf_sender} // '') =~ /\@\Q$1\E\z/i;
+  if ($sender ne '') {
+    $scanner->{spf_sender} = lc $sender;
+  } elsif (defined $scanner->{spf_sender}) {
+    dbg("spf: re-used result names no envelope sender, not crediting it to one");
+    # kept as a key: an envelope sender was found (check_spf_skipped_noenvfrom)
+    $scanner->{spf_sender} = undef;
+  }
+}
+
+# the result and the key=value pairs of a Received-SPF field in the form of
+# RFC 7208 9.1, or nothing: its comment and values can hold the client's text
+sub _parse_received_spf {
+  my ($hdr) = @_;
+
+  $hdr =~ /^received-spf:\s*(pass|neutral|(?:soft)?fail|(?:temp|perm)error|none)\b(.*)\z/is
+    or return;
+  my ($result, $rest, %kv) = (lc $1, $2);
+  $rest =~ s/^\s*(\((?:[^()\\]++|\\.|(?1))*+\))//s;
+  while ($rest =~ /\G\s*([a-z][a-z0-9._-]*)\s*=\s*("(?:[^"\\]++|\\.)*+"|[^\s;"]*)\s*(?:;|(?=\s*\z))/gci) {
+    my ($key, $value) = (lc $1, $2);
+    return if exists $kv{$key};
+    $value =~ s/\\(.)/$1/gs if $value =~ s/^"(.*)"\z/$1/s;
+    $kv{$key} = $value;
+  }
+  return if $rest !~ /\G\s*\z/gc;
+  return ($result, \%kv);
+}
+
 sub _get_sender {
   my ($self, $scanner) = @_;
 
@@ -775,9 +827,9 @@ sub _check_spf_welcomelist {
   $scanner->{spf_welcomelist_from_checked} = 1;
   $scanner->{spf_welcomelist_from} = 0;
 
-  # if we've already checked for an SPF PASS and didn't get it don't waste time
-  # checking to see if the sender address is in the spf welcomelist
-  if ($scanner->{spf_checked} && !$scanner->{spf_pass}) {
+  # the result first: a result reused from a header names its own sender
+  $self->_check_spf($scanner, 0) unless $scanner->{spf_checked};
+  if (!$scanner->{spf_pass}) {
     dbg("spf: welcomelist_from_spf: already checked spf and didn't get pass, skipping welcomelist check");
     return;
   }
@@ -810,9 +862,9 @@ sub _check_def_spf_welcomelist {
   $scanner->{def_spf_welcomelist_from_checked} = 1;
   $scanner->{def_spf_welcomelist_from} = 0;
 
-  # if we've already checked for an SPF PASS and didn't get it don't waste time
-  # checking to see if the sender address is in the spf welcomelist
-  if ($scanner->{spf_checked} && !$scanner->{spf_pass}) {
+  # the result first: a result reused from a header names its own sender
+  $self->_check_spf($scanner, 0) unless $scanner->{spf_checked};
+  if (!$scanner->{spf_pass}) {
     dbg("spf: def_spf_welcomelist_from: already checked spf and didn't get pass, skipping welcomelist check");
     return;
   }
@@ -854,6 +906,30 @@ sub _wlcheck {
 }
 
 ###########################################################################
+
+# Mail::SPF stores explanations in a request that refer to the same request.
+# Perl then never frees the request and its SPF record.  Remember all requests
+# of a check and remove the explanations after it.  "include" and "redirect"
+# make further requests.
+
+package Mail::SpamAssassin::Plugin::SPF::Request;
+
+our @ISA = qw(Mail::SPF::Request);
+
+my @requests;
+
+sub new {
+  my $self = shift->SUPER::new(@_);
+  push @requests, $self;
+  return $self;
+}
+
+sub free_requests {
+  while (my $request = shift @requests) {
+    $request->state('local_explanation', undef);
+    $request->state('authority_explanation', undef);
+  }
+}
 
 1;
 

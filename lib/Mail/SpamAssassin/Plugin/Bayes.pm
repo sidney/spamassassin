@@ -450,7 +450,7 @@ sub learner_close {
   # do a sanity check here.  Weird things happen if we remain tied
   # after compiling; for example, spamd will never see that the
   # number of messages has reached the bayes-scanning threshold.
-  if ($self->{store}->db_readable()) {
+  if ($self->{store} && $self->{store}->db_readable()) {
     warn "bayes: oops! still tied to bayes DBs, untying\n" unless $quiet;
     $self->{store}->untie_db();
   }
@@ -563,7 +563,7 @@ sub _learn_trapped {
 
         # kluge so that forget() won't untie the db on us ...
         my $orig = $self->{main}->{learn_caller_will_untie};
-        $self->{main}->{learn_caller_will_untie} = 1;
+        local $self->{main}->{learn_caller_will_untie} = 1;
 
         my $fatal = !defined $self->{main}->{bayes_scanner}->forget ($msg);
 
@@ -765,7 +765,7 @@ sub learner_is_scan_available {
 
   # We need the DB to stay tied, so if the journal sync occurs, don't untie!
   my $caller_untie = $self->{main}->{learn_caller_will_untie};
-  $self->{main}->{learn_caller_will_untie} = 1;
+  local $self->{main}->{learn_caller_will_untie} = 1;
 
   # Do a journal sync if necessary.  Do this before the nspam_nham_get()
   # call since the sync may cause an update in the number of messages
@@ -805,7 +805,7 @@ sub scan {
   # When we're doing a scan, we'll guarantee that we'll do the untie,
   # so override the global setting until we're done.
   my $caller_untie = $self->{main}->{learn_caller_will_untie};
-  $self->{main}->{learn_caller_will_untie} = 1;
+  local $self->{main}->{learn_caller_will_untie} = 1;  # restored after a die too
 
   goto skip if ($self->{main}->{bayes_scanner}->ignore_message($permsgstatus));
 
@@ -1103,18 +1103,20 @@ sub get_body_from_msg {
 
   my $permsgstatus =
         Mail::SpamAssassin::PerMsgStatus->new($self->{main}, $msg);
-  $msg->extract_message_metadata ($permsgstatus);
   # Run the MIME-part handlers, so that the text they extract (PDF, OCR'd
   # images, calendar invites) is part of what Bayes learns, the same text body
   # rules match against.  _get_msgdata_from_permsgstatus() below already brings
   # these about by way of get_uri_list(), but only as a side effect of wanting
   # URIs; ask for them directly so the token stream does not quietly depend on
-  # that.  Idempotent, so the later call is a no-op.
-  # (Note extract_message_metadata() above is Message::, which does not run
+  # that.  Idempotent, so the later call is a no-op.  They run before
+  # extract_message_metadata(), because plugins such as TextCat read the body
+  # text there.  The text is cached at the first read.
+  # (Note extract_message_metadata() below is Message::, which does not run
   # handlers; the PerMsgStatus:: method of the same name does, but also fires
   # the parsed_metadata plugin callbacks -- DNS lookups the learn path has no
   # use for.)
   $msg->apply_handlers($permsgstatus);
+  $msg->extract_message_metadata ($permsgstatus);
   my $msgdata = $self->_get_msgdata_from_permsgstatus ($permsgstatus);
   $permsgstatus->finish();
 
@@ -1621,6 +1623,7 @@ sub _tokenize_mail_addrs {
   ($addr =~ /(.+)\@(.+)$/) or return ();
   my @toks;
   push(@toks, "U*".$1, "D*".$2);
+  return @toks if length($2) > 255;  # longer than a domain name can be
   $_ = $2; while (s/^[^\.]+\.(.+)$/$1/gs) { push(@toks, "D*".$1); }
   return @toks;
 }

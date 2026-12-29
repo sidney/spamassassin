@@ -148,7 +148,8 @@ sub check_for_faraway_charset_in_headers {
   for my $h (qw(From Subject)) {
     my @hdrs = $pms->get("$h:raw");
     foreach my $hdr (@hdrs) {
-      while ($hdr =~ /=\?(.+?)\?.\?.*?\?=/g) {
+      # skip the rest of a line where no later start can match
+      while ($hdr =~ /=\?(?:(.+?)\?.\?(?:.*?\?=|.*(*SKIP)(*FAIL))|.*(*SKIP)(*FAIL))/g) {
         Mail::SpamAssassin::Locales::is_charset_ok_for_locales($1, @locales)
           or return 1;
       }
@@ -197,9 +198,9 @@ sub check_illegal_chars {
   # (non-ASCII + C0 controls except TAB, NL, CR)
   my $illegal = $str =~ tr/\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\xff//;
 
-  # bare CR or LF are illegal; only \r\n (or bare \n from mbox) followed by whitespace is valid folding
-  (my $str_nofold = $str) =~ s/\r?\n[ \t]//g;
-  $illegal += $str_nofold =~ tr/\x0a\x0d//;
+  # bare CR is illegal; a newline is always a folded line or the end of a field
+  (my $str_nonl = $str) =~ s/\r?\n//g;
+  $illegal += $str_nonl =~ tr/\x0d//;
 
   # minor exemptions for Subject
   if ($illegal > 0 && lc $header eq "subject:raw") {
@@ -218,7 +219,7 @@ sub gated_through_received_hdr_remover {
   my ($self, $pms) = @_;
 
   my $txt = $pms->get("Mailing-List",undef);
-  if (defined $txt && $txt =~ /^contact \S+\@\S+\; run by ezmlm$/m) {
+  if (defined $txt && $txt =~ /^contact \S[^\s\@]*\@\S+\; run by ezmlm$/m) {
     my $dlto = $pms->get("Delivered-To");
     my $rcvd = $pms->get("Received");
 
@@ -342,7 +343,7 @@ sub check_for_msn_groups_headers {
   my ($self, $pms) = @_;
 
   my $to = $pms->get('To');
-  return 0 unless $to =~ /<(\S+)\@groups\.msn\.com>/i;
+  return 0 unless $to =~ /(?<!\S)[^\s<]*<(\S+)\@groups\.msn\.com>/i;
   my $listname = $1;
 
   # from Theo Van Dinter, see bug 591
@@ -355,8 +356,8 @@ sub check_for_msn_groups_headers {
   if ($listname =~ /^notifications$/) {
     return 0 unless $pms->get('Message-Id') =~ /^<\S+\@$server>/;
   } else {
-    return 0 unless $pms->get('Message-Id') =~ /^<$listname-\S+\@groups\.msn\.com>/;
-    return 0 unless $pms->get('EnvelopeFrom:addr') =~ /$listname-bounce\@groups\.msn\.com/;
+    return 0 unless $pms->get('Message-Id') =~ /^<\Q$listname\E-\S+\@groups\.msn\.com>/;
+    return 0 unless $pms->get('EnvelopeFrom:addr') =~ /\Q$listname\E-bounce\@groups\.msn\.com/;
   }
   return 1;
 
@@ -535,11 +536,12 @@ sub check_for_forged_juno_received_headers {
 
   if ($xorig ne '') {
     # New style Juno has no X-Originating-IP header, and other changes
-    if($rcvd !~ /from.*\b(?:juno|untd)\.com.*[\[\(]$IP_ADDRESS[\]\)].*by/
+    # (?>.*?X) takes the first X on the line and is not backtracked into
+    if($rcvd !~ /^(?>.*?from)(?>.*?\b(?:juno|untd)\.com)(?>.*?[\[\(]$IP_ADDRESS[\]\)]).*by/m
         && $rcvd !~ / cookie\.(?:juno|untd)\.com /) { return 1; }
     if(index($xmailer, 'Juno ') == -1) { return 1; }
   } else {
-    if($rcvd =~ /from.*\bmail\.com.*\[$IP_ADDRESS\].*by/) {
+    if($rcvd =~ /^(?>.*?from)(?>.*?\bmail\.com)(?>.*?\[$IP_ADDRESS\]).*by/m) {
       if($xmailer !~ /\bmail\.com/) { return 1; }
     } elsif($rcvd =~ /from (webmail\S+\.untd\.com) \(\1 \[$IP_ADDRESS\]\) by/) {
       if($xmailer !~ /^Webmail Version \d/) { return 1; }
@@ -680,7 +682,7 @@ sub _check_recipients {
   $pms->{tocc_similar} = 0;
   if (scalar (@address) >= TOCC_SIMILAR_COUNT) {
     my @user = map { substr($_,0,TOCC_SIMILAR_LENGTH) } @address;
-    my @fqhn = map { m/\@(.*)/ } @address;
+    my @fqhn = map { m/\@(.*)/ ? $1 : '' } @address;
     my @host = map { substr($_,0,TOCC_SIMILAR_LENGTH) } @fqhn;
     my $hits = 0;
     my $combinations = 0;
@@ -990,6 +992,7 @@ sub check_for_to_in_subject {
 
   my $full_to = $pms->get('To:addr');
   return 0 unless $full_to ne '';
+  $full_to =~ s/^"([^"\\]*)"\@/$1\@/;  # "user"@domain is user@domain
 
   my $subject = $pms->get('Subject');
 
@@ -1043,7 +1046,6 @@ sub check_outlook_message_id {
   return 0 if (abs($diff) < $fudge);
 
   $_ = $pms->get('Received');
-  /(\s.?\d+ \S\S\S \d+ \d+:\d+:\d+ \S+).*?$/;
   $_ = parse_rfc822_date($_) || 0;
   $expected = int(($_ * $x) + $y);
   $diff = $timetoken - $expected;
@@ -1055,7 +1057,10 @@ sub check_outlook_message_id {
 
 =item check_messageid_not_usable
 
-Check for invalid Message-ID header
+Check for invalid Message-ID header.
+
+Deprecated: no shipped rule calls it. The meta rule __UNUSABLE_MSGID in
+20_ratware.cf covers the same cases with header rules.
 
 =back
 
@@ -1067,7 +1072,7 @@ sub check_messageid_not_usable {
 
   # Lyris eats message-ids.  also some ezmlm, I think :(
   $_ = $pms->get("List-Unsubscribe");
-  return 1 if (/<mailto:(?:leave-\S+|\S+-unsubscribe)\@\S+>$/i);
+  return 1 if (/<mailto:(?:leave-\S[^\s\@]*\@|(?>\S+?-unsubscribe\@))\S+>$/i);
 
   # ezmlm again
   if($self->gated_through_received_hdr_remover($pms)) { return 1; }

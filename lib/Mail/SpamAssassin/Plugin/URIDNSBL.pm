@@ -162,6 +162,14 @@ C<bar.com.uriblzone.net>, and C<foo.bar.co.uk> will look up
 C<bar.co.uk.uriblzone.net>.  Using tflag C<notrim> will force full hostname
 lookup, but the specific uribl must support this method.
 
+The domain portion is found with the registry boundary lists
+C<util_rb_tld>, C<util_rb_2tld>, C<util_rb_3tld> and C<util_rb_4tld> (see
+L<Mail::SpamAssassin::Conf>), which sa-update keeps current in
+F<20_aux_tlds.cf>.  A name in those lists is a boundary, so hosting
+services listed there are looked up one level below: with
+C<util_rb_2tld weebly.com>, C<www.foo.weebly.com> looks up
+C<foo.weebly.com.uriblzone.net>.
+
 If an URI consists of an IP address instead of a hostname, the IP address is
 looked up (using the standard reversed quads method) in each C<rhsbl_zone>.
 
@@ -326,7 +334,10 @@ option.  See the C<Mail::SpamAssassin::Conf> POD for details on C<rbl_timeout>.
 package Mail::SpamAssassin::Plugin::URIDNSBL;
 
 use Mail::SpamAssassin::Plugin;
-use Mail::SpamAssassin::Constants qw(:ip);
+use Mail::SpamAssassin::Constants qw(:ip MAX_URIDNSBL_NS_RECORDS
+                                     MAX_URIDNSBL_NS_ADDRESSES
+                                     MAX_URIDNSBL_HOST_ADDRESSES
+                                     MAX_URIDNSBL_ANSWER_RECORDS);
 use Mail::SpamAssassin::Util qw(idn_to_ascii reverse_ip_address);
 use Mail::SpamAssassin::Logger;
 use strict;
@@ -437,6 +448,7 @@ sub check_dnsbl {
   # 3: !a_empty
   # 4: parsed
   # 5: a_empty
+  # 6: DKIM domains and names in the text that mail readers do not link
   my %huris = %{$uris};
   foreach my $uri (keys %huris) {
     my $info = $huris{$uri};
@@ -467,8 +479,11 @@ sub check_dnsbl {
     elsif ($info->{types}->{img}) {
       $entry = 2;
     }
-    elsif ($info->{types}->{parsed} && (keys %{$info->{types}} == 1)) {
-      $entry = 4;
+    elsif ($info->{types}->{domainkeys}) {
+      $entry = 6;
+    }
+    elsif (!grep { !/^(?:parsed|schemeless|unlinked)\z/ } keys %{$info->{types}}) {
+      $entry = $info->{types}->{unlinked} ? 6 : 4;
     }
 
     # take the usable domains and add them to the ordered list
@@ -907,7 +922,8 @@ sub query_hosts_or_domains {
       }
       if (!$seen_lookups->{"A:$host"} && %$areviprules) {
         $seen_lookups->{"A:$host"} = 1;
-        if ($self->lookup_a_record($pms, $host, [keys %$areviprules])) {
+        if ($self->lookup_a_record($pms, $host, [keys %$areviprules],
+                                   MAX_URIDNSBL_HOST_ADDRESSES)) {
           $launched_rules{$_} = 1  foreach (keys %$areviprules);
         }
       }
@@ -970,7 +986,12 @@ sub complete_ns_lookup {
   my $nsreviprules = $pms->{uridnsbl_active_rules_nsrevipbl};
   my $seen_lookups = $pms->{uridnsbl_seen_lookups};
 
+  if ((grep { $_->type eq 'NS' } @answer) > MAX_URIDNSBL_ANSWER_RECORDS) {
+    $pms->got_hit('URIBL_LIMIT_EXCEEDED', '', ruletype => 'eval');
+  }
+
   my $j = 0;
+  my $ns_count = 0;
   foreach my $rr (@answer) {
     $j++;
     my $str = $rr->string;
@@ -979,6 +1000,11 @@ sub complete_ns_lookup {
     dbg("uridnsbl: got($j) NS for $ent->{lookup}: $str");
 
     if ($rr->type eq 'NS') {
+      if (++$ns_count > MAX_URIDNSBL_NS_RECORDS) {
+        dbg("uridnsbl: complete_ns_lookup %s: more than %d NS records, ".
+            "following only the first ones", $ent->{lookup}, MAX_URIDNSBL_NS_RECORDS);
+        last;
+      }
       my $nsmatch = lc $rr->nsdname;  # available since at least Net::DNS 0.14
       my $nsrhblstr = $nsmatch;
       my $fullnsrhblstr = $nsmatch;
@@ -996,9 +1022,10 @@ sub complete_ns_lookup {
         }
       }
       else {
-        if (!$seen_lookups->{"A:$nsmatch"}) {
-          $seen_lookups->{"A:$nsmatch"} = 1;
-          $self->lookup_a_record($pms, $nsmatch, [keys %$nsreviprules]);
+        if (!$seen_lookups->{"NSA:$nsmatch"}) {
+          $seen_lookups->{"NSA:$nsmatch"} = 1;
+          $self->lookup_a_record($pms, $nsmatch, [keys %$nsreviprules],
+                                 MAX_URIDNSBL_NS_ADDRESSES);
         }
         $nsrhblstr = $self->{main}->{registryboundaries}->trim_domain($nsmatch);
       }
@@ -1027,7 +1054,8 @@ sub complete_ns_lookup {
 # ---------------------------------------------------------------------------
 
 sub lookup_a_record {
-  my ($self, $pms, $lookup, $rules) = @_;
+  my ($self, $pms, $lookup, $rules, $max_addresses) = @_;
+  $max_addresses //= MAX_URIDNSBL_NS_ADDRESSES;
 
   $lookup = idn_to_ascii($lookup);
 
@@ -1036,6 +1064,7 @@ sub lookup_a_record {
     type => "URIBL",
     lookup => $lookup,
     domain => $lookup,
+    max_addresses => $max_addresses,
   };
   $pms->{async}->bgsend_and_start_lookup($lookup, 'A', undef, $ent,
     sub { my ($ent,$pkt) = @_;
@@ -1057,10 +1086,19 @@ sub complete_a_lookup {
     join(',', @{$ent->{rulename}}));
 
   my $j = 0;
+  my $a_count = 0;
   my @answer = $pkt->answer;
+  if ((grep { $_->type eq 'A' } @answer) > MAX_URIDNSBL_ANSWER_RECORDS) {
+    $pms->got_hit('URIBL_LIMIT_EXCEEDED', '', ruletype => 'eval');
+  }
   foreach my $rr (@answer) {
     $j++;
     next if $rr->type ne 'A';
+    if (++$a_count > $ent->{max_addresses}) {
+      dbg("uridnsbl: complete_a_lookup %s: more than %d A records, ".
+          "looking up only the first ones", $ent->{lookup}, $ent->{max_addresses});
+      last;
+    }
     my $ip_address = $rr->address;
     dbg("uridnsbl: complete_a_lookup got(%d) A for %s: %s",
         $j, $ent->{lookup}, $ip_address);

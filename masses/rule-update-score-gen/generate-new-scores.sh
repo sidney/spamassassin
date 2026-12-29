@@ -45,7 +45,7 @@ SPAMHISTORY=2
 if [[ "$OPTION" = "force" ]]; then
   MINHAMCONTRIBS=8
   MINSPAMCONTRIBS=8
-  MINHAMCOUNT=100000
+  MINHAMCOUNT=75000
   MINSPAMCOUNT=55000
   HAMHISTORY=96
   SPAMHISTORY=3
@@ -201,7 +201,7 @@ perl Makefile.PL < /dev/null || exit $?
 make > make.out 2>&1 || exit $?
 
 # strip scores from new rules so that the garescorer can set them
-grep -v ^score rules/72_active.cf > rules/72_active.cf-scoreless
+grep -a -v ^score rules/72_active.cf > rules/72_active.cf-scoreless
 mv -f rules/72_active.cf-scoreless rules/72_active.cf
 
 date

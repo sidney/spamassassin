@@ -54,12 +54,12 @@ header __FROM_ALL_NUMS		From:addr =~ /^(?:\d{1,9}|[02-9]\d{10}|\d{12,})@/
 header FROM_OFFERS		From:addr =~ /\@\S*offers(?![eo]n\b)/i
 describe FROM_OFFERS		From address is "at something-offers"
 
-header FROM_NO_USER		From =~ /(?:^\@|<\@| \@[^\)<]*$|<>)/ [if-unset: unset@unset.unset]
+header FROM_NO_USER		From =~ /(?:^\@|<\@| \@(?:(?! \@)[^\)<])*$|<>)/ [if-unset: unset@unset.unset]
 describe FROM_NO_USER		From: has no local-part before @ sign
 
 # also 100% valid
 # bug 6149: avoid common .jp false positives
-header __PLING_QUERY		Subject =~ /\?.*!|!.*\?/
+header __PLING_QUERY		Subject =~ /\?[^?!\n]*!|![^?!\n]*\?/
 meta PLING_QUERY                (__PLING_QUERY && !__ISO_2022_JP_DELIM)
 describe PLING_QUERY		Subject has exclamation mark and question mark
 
@@ -89,7 +89,7 @@ header __MSGID_RANDY		Message-ID =~ /<[a-z\d][a-z\d\$-]{10,29}[a-z\d]\@[a-z\d][a
 # heuristic to eliminate most good Message-ID formats
 header __MSGID_OK_HEX		Message-ID =~ /\b[a-f\d]{8}\b/
 header __MSGID_OK_DIGITS	Message-ID =~ /\d{10}/
-header __MSGID_OK_HOST		Message-ID =~ /\@(?:\D{2,}|(?:\d{1,3}\.){3}\d{1,3})>/
+header __MSGID_OK_HOST		Message-ID =~ /\@(?:\D{2}[^\d>\@]*[^\d>]{0,2}|(?:\d{1,3}\.){3}\d{1,3})>/
 meta MSGID_RANDY	(__MSGID_RANDY && !(__MSGID_OK_HEX || __MSGID_OK_DIGITS || __MSGID_OK_HOST))
 describe MSGID_RANDY		Message-Id has pattern used in spam
 
@@ -183,15 +183,15 @@ ifplugin Mail::SpamAssassin::Plugin::HeaderEval
 meta __SUBJECT_NEEDS_MIME	__SUBJ_ILLEGAL_CHARS
 endif
 
-header __SUBJECT_ENCODED_QP	Subject:raw =~ /=\?\S+\?Q\?/i
-header __SUBJECT_ENCODED_B64	Subject:raw =~ /=\?\S+\?B\?/i
+header __SUBJECT_ENCODED_QP	Subject:raw =~ /(?:^|\s)(?>\S*?=\?)\S+\?Q\?/i
+header __SUBJECT_ENCODED_B64	Subject:raw =~ /(?:^|\s)(?>\S*?=\?)\S+\?B\?/i
 
 
 
 header __FROM_NEEDS_MIME	From:name:raw =~ /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\xff]/
 header __FROM_NEEDS_MIME2	From:name =~ /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\xff]/
-header __FROM_ENCODED_QP	From:raw =~ /=\?\S+\?Q\?/i
-header __FROM_ENCODED_B64	From:raw =~ /=\?\S+\?B\?/i
+header __FROM_ENCODED_QP	From:raw =~ /(?:^|\s)(?>\S*?=\?)\S+\?Q\?/i
+header __FROM_ENCODED_B64	From:raw =~ /(?:^|\s)(?>\S*?=\?)\S+\?B\?/i
 
 
 meta FROM_EXCESS_BASE64		__FROM_ENCODED_B64 && !__FROM_NEEDS_MIME2
@@ -352,7 +352,7 @@ describe SUBJ_YOUR_FAMILY	Subject contains "Your Family"
 header RCVD_FAKE_HELO_DOTCOM    Received =~ /^from (?:msn|yahoo|yourwebsite|lycos|excite|cs|aol|localhost|koreanmail|allexecs|mydomain|juno|eudoramail|compuserve|desertmail|excite|caramail)\.com \(/m
 describe RCVD_FAKE_HELO_DOTCOM  Received contains a faked HELO hostname
 
-header SUBJECT_DIET		Subject =~ /\bLose .*(?:pounds|lbs|weight)/i
+header SUBJECT_DIET		Subject =~ /^(?>.*?\bLose ).*(?:pounds|lbs|weight)/mi
 describe SUBJECT_DIET		Subject talks about losing pounds
 
 
@@ -365,7 +365,8 @@ header MIME_BOUND_MANY_HEX	Content-Type =~ /boundary="[\da-f]{8}(?:-[\da-f]{4}){
 describe MIME_BOUND_MANY_HEX	Spam tool pattern in MIME boundary
 
 # note: the first alternation is anchored for speed
-header TO_MALFORMED             To !~ /(?:^|[^\S"])(?:(?:\"[^\"]+\"|\S+)\@\S+\.\S+|^\s*.+:\s*;|^\s*\"[^\"]+\":\s*;|^\s*\([^\)]*\)\s*$|<\S+(?:\!\S+){1,}>|^\s*$)/ [if-unset: unset@unset.unset]
+# (?:.+|(?<=[^\S\n])) is "at least one character before the colon" after the \s*+
+header TO_MALFORMED             To !~ /(?:^|[^\S"])(?:(?:\"[^\"]+\"|\S[^\s\@]*)\@\S+\.\S+|^\s*+(?:.+|(?<=[^\S\n])):\s*;|^\s*\"[^\"]+\":\s*;|^\s*\([^\)]*\)\s*$|<\S[^\s!]*\!\S+>|^\s*$)/ [if-unset: unset@unset.unset]
 describe TO_MALFORMED           To: has a malformed address
 
 header __CD                     exists:Content-Disposition
@@ -398,18 +399,18 @@ describe FAKE_OUTBLAZE_RCVD	Received header contains faked 'mr.outblaze.com'
 header UNCLOSED_BRACKET		ALL =~ /\[\d+\r?\n/s
 describe UNCLOSED_BRACKET	Headers contain an unclosed bracket
 
-header FROM_DOMAIN_NOVOWEL	From =~ /\@\S*[bcdfgjklmnpqrstvwxz]{7}/i
+header FROM_DOMAIN_NOVOWEL	From =~ /\@[^\s\@]*[bcdfgjklmnpqrstvwxz]{7}/i
 describe FROM_DOMAIN_NOVOWEL	From: domain has series of non-vowel letters
 tflags FROM_DOMAIN_NOVOWEL userconf     # lock scores low
 
-header FROM_LOCAL_NOVOWEL	From =~ /[bcdfgjklmnpqrstvwxz]{7}\S*\@/i
+header FROM_LOCAL_NOVOWEL	From =~ /(?:^|\s)(?>\S*?[bcdfgjklmnpqrstvwxz]{7})\S*\@/i
 describe FROM_LOCAL_NOVOWEL	From: localpart has series of non-vowel letters
 tflags FROM_LOCAL_NOVOWEL userconf     # lock scores low
 
-header FROM_LOCAL_HEX		From =~ /[0-9a-f]{11}\S*\@/i
+header FROM_LOCAL_HEX		From =~ /(?:^|\s)(?>\S*?[0-9a-f]{11})\S*\@/i
 describe FROM_LOCAL_HEX		From: localpart has long hexadecimal sequence
 
-header FROM_LOCAL_DIGITS	From =~ /\d{11}\S*\@/i
+header FROM_LOCAL_DIGITS	From =~ /(?:^|\s)(?>\S*?\d{11})\S*\@/i
 describe FROM_LOCAL_DIGITS	From: localpart has long digit sequence
 
 header __TOCC_EXISTS		exists:ToCc
@@ -580,9 +581,34 @@ header HEAD_LONG                eval:check_msg_parse_flags('truncated_header')
 describe HEAD_LONG              Message headers are very long
 tflags HEAD_LONG                userconf
 
+# The end of a long header or header field is cut off.  Rules then do not
+# see an address or a text there.
+header __HEADER_CUT             eval:check_msg_parse_flags('truncated_header')
+header __FROM_LONG              From:raw =~ /^.{8000}/s
+header __REPLYTO_LONG           Reply-To:raw =~ /^.{8000}/s
+header __SUBJECT_LONG           Subject:raw =~ /^.{8000}/s
+meta HEADER_FIELD_LONG          __HEADER_CUT && (__FROM_LONG || __REPLYTO_LONG || __SUBJECT_LONG)
+describe HEADER_FIELD_LONG      From, Reply-To or Subject too long
+# 46,000 characters: ALL can end there when the next field is long
+header __HEADER_TOTAL_LONG      ALL =~ /^(?:.{9200}){5}/s
+meta HEADER_TOTAL_LONG          __HEADER_CUT && __HEADER_TOTAL_LONG
+describe HEADER_TOTAL_LONG      Message header too long
+
 header MISSING_HB_SEP		eval:check_msg_parse_flags('missing_head_body_separator')
 describe MISSING_HB_SEP		Missing blank line between message header and body
 tflags MISSING_HB_SEP		userconf
+
+# a field name may start with "--", but the parser ends the header there
+header __HDR_ENDS_EARLY		eval:check_msg_parse_flags('missing_head_body_separator')
+full __DASHES_FIELD		/^--(?=[\041-\071\073-\377]*[ \t\r\n\013\014]*:)/m
+meta HEADER_NAME_DASHES		__HDR_ENDS_EARLY && __DASHES_FIELD
+describe HEADER_NAME_DASHES	Header field name starts with two dashes
+
+header HEADER_LIMIT_EXCEEDED	eval:check_msg_parse_flags('too_many_header_fields')
+describe HEADER_LIMIT_EXCEEDED	Message has too many header fields
+
+header RELAY_FIELD_LIMIT_EXCEEDED	eval:check_msg_parse_flags('relay_field_truncated')
+describe RELAY_FIELD_LIMIT_EXCEEDED	Overlong name or address in a Received header
 
 endif
 

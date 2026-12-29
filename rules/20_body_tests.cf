@@ -151,8 +151,38 @@ rawbody __MIME_CHARSET_FARAWAY	eval:check_for_mime('mime_faraway_charset')
 body MIME_BAD_ISO_CHARSET	eval:check_for_mime('mime_bad_iso_charset')
 describe MIME_BAD_ISO_CHARSET	MIME character set is an unknown ISO charset
 
-body MIMEPART_LIMIT_EXCEEDED	eval:check_for_mime('mimepart_limit_exceeded')
+body MIMEPART_LIMIT_EXCEEDED	eval:check_msg_parse_flags('mimepart_limit_exceeded')
 describe MIMEPART_LIMIT_EXCEEDED Message has too many MIME parts
+
+body MIMEHEADER_LIMIT_EXCEEDED	eval:check_msg_parse_flags('mime_header_truncated')
+describe MIMEHEADER_LIMIT_EXCEEDED A Content-* header field is too long
+
+body URI_LIMIT_EXCEEDED		eval:check_msg_parse_flags('uri_count_truncated')
+describe URI_LIMIT_EXCEEDED	Message has too many URIs
+
+body URI_NESTING_EXCEEDED	eval:check_msg_parse_flags('uri_nesting_truncated')
+describe URI_NESTING_EXCEEDED	Message has too many levels of nested URIs
+
+body PDF_TEXT_LIMIT_EXCEEDED	eval:check_msg_parse_flags('pdf_text_truncated')
+describe PDF_TEXT_LIMIT_EXCEEDED	Message has too much text in PDFs
+
+body IMAGE_PIXEL_LIMIT_EXCEEDED	eval:check_msg_parse_flags('image_pixel_limit_exceeded')
+describe IMAGE_PIXEL_LIMIT_EXCEEDED	Image too large for OCR, or of unknown size
+
+body HANDLER_TIME_EXCEEDED	eval:check_msg_parse_flags('handler_time_exceeded')
+describe HANDLER_TIME_EXCEEDED	Message parts took too long to handle
+
+body HANDLER_TEXT_LIMIT_EXCEEDED	eval:check_msg_parse_flags('handler_text_truncated')
+describe HANDLER_TEXT_LIMIT_EXCEEDED	Text from an attachment was cut short
+
+body HANDLER_PART_LIMIT_EXCEEDED	eval:check_msg_parse_flags('handler_parts_truncated')
+describe HANDLER_PART_LIMIT_EXCEEDED	Message has too many extracted parts
+
+body ZIP_ENTRY_LIMIT_EXCEEDED	eval:check_msg_parse_flags('zip_entry_limit_exceeded')
+describe ZIP_ENTRY_LIMIT_EXCEEDED	Zip archive has too many entries to open
+
+body ASKDNS_LIMIT_EXCEEDED	eval:check_msg_parse_flags('askdns_tag_truncated')
+describe ASKDNS_LIMIT_EXCEEDED	Message has too many tag values for AskDNS queries
 
 endif
 

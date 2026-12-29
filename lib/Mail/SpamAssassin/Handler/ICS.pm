@@ -104,6 +104,7 @@ use warnings;
 use re 'taint';
 
 use Mail::SpamAssassin::Handler;
+use Mail::SpamAssassin::Constants qw(RULENAME_RE IS_RULENAME);
 use Mail::SpamAssassin::Logger qw(dbg would_log);
 use Mail::SpamAssassin::Util qw(compile_regexp untaint_var);
 
@@ -112,6 +113,8 @@ my $HTML_TAG_RE = qr{</?(?:a|abbr|b|blockquote|br|div|em|font|h[1-6]|i|img|li|ol
                        |p|span|strong|table|td|th|tr|u|ul)\b}xi;
 
 our @ISA = qw(Mail::SpamAssassin::Handler);
+
+my $RULENAME_RE = RULENAME_RE;
 
 sub log_dbg { Mail::SpamAssassin::Logger::dbg ("ics: @_"); }
 
@@ -148,7 +151,7 @@ sub set_config {
       code => sub {
         my ($self, $key, $value, $line) = @_;
 
-        if ($value !~ /^(\S+)\s+(.+)$/) {
+        if ($value !~ /^(${RULENAME_RE})\s+(.+)$/) {
           return $Mail::SpamAssassin::Conf::INVALID_VALUE;
         }
         my ($name, $pattern) = ($1, $2);
@@ -186,34 +189,35 @@ sub handle_ics {
     event_count => 0,
     props       => {},
     seen        => {},
+    uids        => {},
     nodes       => [],   # every ICS part, for _get_ics_text to gather rendered text
   };
 
   # Parse the part into per-event records, then merge each event exactly once,
-  # keyed by its UID.  Senders (e.g. Google Calendar) routinely attach the same
-  # invite twice -- once inline as text/calendar and once as a base64
+  # keyed by its UID, text and links.  Senders (e.g. Google Calendar) routinely
+  # attach the same invite twice -- once inline as text/calendar and once as a base64
   # application/ics file -- and both copies reach the handler.  The two copies are
   # NOT byte-identical (different line folding / CRLF), so a raw-bytes fingerprint
-  # would not catch them; the event UID is the RFC 5545 identity of the invite and
-  # is stable across both serialisations.  Distinct events (e.g. recurrence
-  # exceptions) have distinct UIDs and are all counted.
+  # would not catch them; the UID and the parsed text are the same in both.  The
+  # UID is not enough: a changed occurrence of a repeating event has the UID of the
+  # series (RFC 5545, RECURRENCE-ID).
   my $events = $self->_parse_ics($data);
 
   my %content;   # MIME type => [ values ] from this node's (deduped) events
 
   for my $ev ( @$events ) {
-    # Fall back to a content fingerprint for events with no UID, so duplicate
-    # UID-less events across the two parts still collapse without merging
-    # genuinely different UID-less events together.
-    my $key = defined($ev->{uid}) && $ev->{uid} ne ''
-      ? "uid:$ev->{uid}"
-      : 'fp:'.join("\x00", (map { @{ $ev->{content}{$_} } } sort keys %{ $ev->{content} }),
+    my $uid = defined($ev->{uid}) ? $ev->{uid} : '';
+    my $key = join("\x00", $uid, (map { @{ $ev->{content}{$_} } } sort keys %{ $ev->{content} }),
                            map { $_->[0] } @{$ev->{uris}});
 
     if ($ics->{seen}{$key}++) {
-      log_dbg("skipping duplicate event ($key): ".($node->{name} || '?'));
+      log_dbg("skipping duplicate event ($uid): ".($node->{name} || '?'));
       next;
     }
+
+    # Count the attendees of a repeating event once, not again for each changed
+    # occurrence.
+    delete $ev->{props}{ATTENDEE} if $uid ne '' && $ics->{uids}{$uid}++;
 
     push @{ $content{$_} }, @{ $ev->{content}{$_} } for keys %{ $ev->{content} };
 
@@ -261,7 +265,7 @@ sub handle_ics {
 # props holds every property's raw (unfolded) content line keyed by upper-cased
 # name, for check_ics_event_prop to search (the "random start time" signal is
 # derived from the raw DTSTART line).  Returning per-event lets handle_ics dedupe
-# by UID.  Only properties inside a VEVENT are considered.
+# them.  Only properties inside a VEVENT are considered.
 sub _parse_ics {
   my ($self, $data) = @_;
 
@@ -410,6 +414,9 @@ sub finish_parsing_end {
 
   my $would_log = would_log('dbg');
 
+  # Rule names are handed to the generated code as data (@rule_names,
+  # indexed by $loopid) and never pasted into its source text.
+  my @rule_names;
   my $eval = <<'EOF';
 package Mail::SpamAssassin::Handler::ICS;
 
@@ -425,13 +432,20 @@ EOF
 
   my $loopid = 0;
   foreach my $name (keys %{$conf->{icstext_rules}}) {
+    # defence in depth: only valid rule names, even though the name is
+    # passed to the generated code as data
+    if ($name !~ IS_RULENAME) {
+      dbg("ics: skipping icstext rule with invalid name: $name");
+      next;
+    }
     $loopid++;
+    $rule_names[$loopid] = $name;
     my $tflags = $conf->{tflags}->{$name} || '';
 
     my ($dbg_running_rule, $dbg_ran_rule) = ('', '');
     if ($would_log) {
-      $dbg_running_rule = qq(dbg("running rule $name"););
-      $dbg_ran_rule = qq(dbg(qq(ran rule $name ======> got hit "\$match")););
+      $dbg_running_rule = qq(dbg("running rule \$rule_names[$loopid]"););
+      $dbg_ran_rule = qq(dbg(qq(ran rule \$rule_names[$loopid] ======> got hit "\$match")););
     }
 
     my $ifwhile   = 'if';
@@ -452,13 +466,13 @@ EOF
 
     $eval .= <<"EOF";
     $dbg_running_rule
-    \$test_qr = \$pms->{conf}->{icstext_rules}->{$name};
+    \$test_qr = \$pms->{conf}->{icstext_rules}->{\$rule_names[$loopid]};
     $init_hits
     rule_$loopid: foreach my \$line (\@\$ics_text) {
         $ifwhile ( \$line =~ /\$test_qr/$modifiers ) {
             my \$match = defined \${^MATCH} ? \${^MATCH} : '<negative match>';
             $dbg_ran_rule
-            \$pms->got_hit('$name', 'ICS: ', 'ruletype' => 'rawbody');
+            \$pms->got_hit(\$rule_names[$loopid], 'ICS: ', 'ruletype' => 'rawbody');
             $last
         }
     }

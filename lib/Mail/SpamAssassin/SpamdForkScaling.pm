@@ -833,7 +833,7 @@ sub need_to_add_server {
   my $cur = ${$self->{cur_children_ref}};
   $cur++;
   dbg("prefork: adjust: increasing, not enough idle children ($num_idle < $self->{min_idle})");
-  $pid = main::spawn();
+  $pid = main::spawn() or return;
   # servers will be started once main_server_poll() returns
 
   #Added for bug 6304 to work on notifying administrators of poor parameters for spamd
@@ -858,6 +858,8 @@ sub need_to_del_server {
   }
 
   if (!defined $pid) {
+    # a SIGHUP after the idle count has killed all children, bug 6006
+    return if $self->{am_exiting};
     # this should be impossible. assert it
     die "prefork: oops! no idle kids in need_to_del_server?";
   }

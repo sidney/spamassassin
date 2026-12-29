@@ -168,6 +168,7 @@ mimeheader	__SCC_BOGUS_CTE_1	Content-Transfer-Encoding =~ /^Hexa/i
 meta		SCC_BOGUS_CTE_1	__SCC_BOGUS_CTE_1
 describe	SCC_BOGUS_CTE_1	Bogus Content-Transfer-Encoding header
 tflags		SCC_BOGUS_CTE_1 publish
+#score		SCC_CTMPP	2.5
 endif
 
 ifplugin Mail::SpamAssassin::Plugin::MIMEHeader
@@ -175,6 +176,7 @@ mimeheader	__SCC_CTMPP     Content-Type =~ /multipart\/parallel/
 describe	SCC_CTMPP	Uncommon Content-Type
 meta		SCC_CTMPP	__SCC_CTMPP
 tflags		SCC_CTMPP	publish
+#score		SCC_CTMPP	2.5
 endif
 
 describe	__SCC_MIME_BOUNDARY2	Idiosyncratic boundary-like string
@@ -231,4 +233,24 @@ uri		__SCC_MSPHISH	/https:\/\/login\.microsoft/
 describe	SCC_MSPHISH	Looks like a MS Phish
 meta		SCC_MSPHISH	__SCC_MSPHISH
 
+describe	SCC_CHROMEX	Chrome extension spoor
+rawbody		SCC_CHROMEX	/src=“chrome-extension/i
+score		SCC_CHROMEX	2
+
+describe	SCC_CLANK	Open Admission of Robotry
+body		SCC_CLANK	/I am an autonomous agent/
+score		SCC_CLANK	4
+
+describe	SCC_CLANK_1	Open Admission of Robotry
+body		SCC_CLANK_1	/Sent by an AI agent on iLands/
+score		SCC_CLANK_1	4
+
+describe	SCC_CLANK_2	Open Admission of Robotry
+header		SCC_CLANK_2	ALL =~ /\bilands.(app|ai)/
+score		SCC_CLANK_2	4
+
+
+describe	SCC_CLANK_3	Open Admission of Robotry
+body		SCC_CLANK_3	/Sent by an AI agent on iLands./
+score		SCC_CLANK_3	4
 

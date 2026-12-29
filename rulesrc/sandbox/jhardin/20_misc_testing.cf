@@ -78,24 +78,29 @@ ifplugin Mail::SpamAssassin::Plugin::MIMEHeader
   describe     OBFU_HTML_ATTACH    HTML attachment with non-text MIME type
   tflags       OBFU_HTML_ATTACH    publish
 
-  mimeheader   OBFU_TEXT_ATTACH    Content-Type =~ m,\bapplication/octet-stream\b.+\.txt\b,i
+  mimeheader   __OBFU_TEXT_ATTACH  Content-Type =~ m,\bapplication/octet-stream\b.+\.txt\b,i
+  meta         OBFU_TEXT_ATTACH    __OBFU_TEXT_ATTACH
   describe     OBFU_TEXT_ATTACH    Text attachment with non-text MIME type
   #score        OBFU_TEXT_ATTACH    2.5
   tflags       OBFU_TEXT_ATTACH    publish
 
-  mimeheader   OBFU_DOC_ATTACH     Content-Type =~ m,\bapplication/octet-stream\b.+\.(?:doc|rtf)\b,i
+  mimeheader   __OBFU_DOC_ATTACH   Content-Type =~ m,\bapplication/octet-stream\b.+\.(?:doc|rtf)\b,i
+  meta         OBFU_DOC_ATTACH     __OBFU_DOC_ATTACH
   describe     OBFU_DOC_ATTACH     MS Document attachment with generic MIME type
   #score        OBFU_DOC_ATTACH     0.25
 
-  mimeheader   OBFU_PDF_ATTACH     Content-Type =~ m,\bapplication/octet-stream\b.+\.pdf\b,i
+  mimeheader   __OBFU_PDF_ATTACH   Content-Type =~ m,\bapplication/octet-stream\b.+\.pdf\b,i
+  meta         OBFU_PDF_ATTACH     __OBFU_PDF_ATTACH
   describe     OBFU_PDF_ATTACH     PDF attachment with generic MIME type
   #score        OBFU_PDF_ATTACH     0.25
 
-  mimeheader   OBFU_JPG_ATTACH     Content-Type =~ m,\bapplication/octet-stream\b.+\.jpe?g\b,i
+  mimeheader   __OBFU_JPG_ATTACH   Content-Type =~ m,\bapplication/octet-stream\b.+\.jpe?g\b,i
+  meta         OBFU_JPG_ATTACH     __OBFU_JPG_ATTACH
   describe     OBFU_JPG_ATTACH     JPG attachment with generic MIME type
   #score        OBFU_JPG_ATTACH     1.50
 
-  mimeheader   OBFU_GIF_ATTACH     Content-Type =~ m,\bapplication/octet-stream\b.+\.gif\b,i
+  mimeheader   __OBFU_GIF_ATTACH   Content-Type =~ m,\bapplication/octet-stream\b.+\.gif\b,i
+  meta         OBFU_GIF_ATTACH     __OBFU_GIF_ATTACH
   describe     OBFU_GIF_ATTACH     GIF attachment with generic MIME type
   #score        OBFU_GIF_ATTACH     1.50
 
@@ -123,8 +128,8 @@ ifplugin Mail::SpamAssassin::Plugin::MIMEHeader
   mimeheader   __MALW_ATTACH_01_01 Content-Disposition =~ /\bfilename(?:="?[^"]+|\*(?:\d+\*)?=(?:UTF-8'')?\S+)\.SettingContent-ms\b/i
   mimeheader   __MALW_ATTACH_01_02 Content-Type =~ /\bname="?[^"]+\.SettingContent-ms\b/i
   # others
-  mimeheader   __MALW_ATTACH_02_01 Content-Disposition =~ /\bfilename(?:="?[^"]*|\*(?:\d+\*)?=(?:UTF-8'')?\S*)(?:invoice|statement|payment(?: advice)?|(?:[.,_]|%C2%B7|[\xc2][\xb7])(?:pdf|img|png|gif|jpe?g|webp))\.(?:ace|zip|rar|r17|[7g]?z|iso)[";$]/i
-  mimeheader   __MALW_ATTACH_02_02 Content-Type =~ /\bname="?[^"]*(?:invoice|statement|payment(?: advice)?|(?:[.,_]|[\xc2][\xb7])(?:pdf|img|png|gif|jpe?g|webp))\.(?:ace|zip|rar|r17|[7g]?z|iso)[";$]/i
+  mimeheader   __MALW_ATTACH_02_01 Content-Disposition =~ /\bfilename(?:="?(?:(?!\bfilename=)[^"])*|\*(?:\d+\*)?=(?:UTF-8'')?(?:(?!\bfilename\*(?:\d+\*)?=)\S)*)(?:invoice|statement|payment(?: advice)?|(?:[.,_]|%C2%B7|[\xc2][\xb7])(?:pdf|img|png|gif|jpe?g|webp))\.(?:ace|zip|rar|r17|[7g]?z|iso)[";$]/i
+  mimeheader   __MALW_ATTACH_02_02 Content-Type =~ /\bname="?(?:(?!\bname=)[^"])*(?:invoice|statement|payment(?: advice)?|(?:[.,_]|[\xc2][\xb7])(?:pdf|img|png|gif|jpe?g|webp))\.(?:ace|zip|rar|r17|[7g]?z|iso)[";$]/i
   meta         __MALW_ATTACH       __MALW_ATTACH_01_01 || __MALW_ATTACH_01_02 || __MALW_ATTACH_02_01 || __MALW_ATTACH_02_02
   meta         MALW_ATTACH         __MALW_ATTACH && !__HAS_THREAD_INDEX 
   describe     MALW_ATTACH         Attachment filename suspicious, probable malware exploit
@@ -136,8 +141,8 @@ ifplugin Mail::SpamAssassin::Plugin::MIMEHeader
   describe     ISO_ATTACH          ISO attachment - possible malware delivery
   score        ISO_ATTACH          3.000	# limit
 
-  mimeheader   __PHISH_ATTACH_01_01  Content-Disposition =~ /\bfilename(?:="?[^"]*|\*(?:\d+\*)?=(?:UTF-8'')?\S*)(?:\.|%C2%B7|[\xc2][\xb7]|_)(?:pdf|docx?)\.html?[";$]/i
-  mimeheader   __PHISH_ATTACH_01_02  Content-Type =~ /\bname="?[^"]*(?:\.|[\xc2][\xb7]|_)(?:pdf|docx?)\.html?[";$]/i
+  mimeheader   __PHISH_ATTACH_01_01  Content-Disposition =~ /\bfilename(?:="?(?:(?!\bfilename=)[^"])*|\*(?:\d+\*)?=(?:UTF-8'')?(?:(?!\bfilename\*(?:\d+\*)?=)\S)*)(?:\.|%C2%B7|[\xc2][\xb7]|_)(?:pdf|docx?)\.html?[";$]/i
+  mimeheader   __PHISH_ATTACH_01_02  Content-Type =~ /\bname="?(?:(?!\bname=)[^"])*(?:\.|[\xc2][\xb7]|_)(?:pdf|docx?)\.html?[";$]/i
   meta         PHISH_ATTACH          (__PHISH_ATTACH_01_01 || __PHISH_ATTACH_01_02) && !__HAS_SENDER 
   describe     PHISH_ATTACH          Attachment filename suspicious, probable phishing
   tflags       PHISH_ATTACH          publish
@@ -225,7 +230,7 @@ score          FROM_MISSP_EH_MATCH   2.00	# max
 #describe       FROM_MISSP_URI        From misspaced, has URI
 #score          FROM_MISSP_URI        2.00	# max
 
-meta           FROM_MISSP_USER       (__FROM_RUNON && NSL_RCVD_FROM_USER)
+meta           FROM_MISSP_USER       (__FROM_RUNON && __NSL_RCVD_FROM_USER)
 describe       FROM_MISSP_USER       From misspaced, from "User"
 
 # all hits > 10 points already
@@ -274,14 +279,14 @@ describe       FROM_MISSP_DYNIP      From misspaced + dynamic rDNS
 
 
 # observed in spam 8/2009
-header         __MUA_EQ_ORG_1        ALL =~ /\nX-Mailer: ([^\n]+)\n.*Organization: \1\n/ism
-header         __MUA_EQ_ORG_2        ALL =~ /\nOrganization: ([^\n]+)\n.*X-Mailer: \1\n/ism
+header         __MUA_EQ_ORG_1        ALL =~ /\nX-Mailer: ([^\n]+)\n(?:[^\n]*\n){0,100}Organization: \1\n/ism
+header         __MUA_EQ_ORG_2        ALL =~ /\nOrganization: ([^\n]+)\n(?:[^\n]*\n){0,100}X-Mailer: \1\n/ism
 meta           MAILER_EQ_ORG         __MUA_EQ_ORG_1 || __MUA_EQ_ORG_2
 describe       MAILER_EQ_ORG         X-Mailer: same as Organization:
 #tflags         MAILER_EQ_ORG         publish
 
-header         __FROM_EQ_ORG_1       ALL =~ /\nFrom: "?([^\n]+)"? <[^>]+>\n.*Organization: \1\n/ism
-header         __FROM_EQ_ORG_2       ALL =~ /\nOrganization: ([^\n]+)\n.*From: "?\1"?/ism
+header         __FROM_EQ_ORG_1       ALL =~ /\nFrom: "?([^\n]+)"? <[^<>]+>\n(?:[^\n]*\n){0,100}Organization: \1\n/ism
+header         __FROM_EQ_ORG_2       ALL =~ /\nOrganization: ([^\n]+)\n(?:[^\n]*\n){0,100}From: "?\1"?/ism
 #meta           FROM_EQ_ORG           __FROM_EQ_ORG_1 || __FROM_EQ_ORG_2
 #describe       FROM_EQ_ORG           From: same as Organization:
 #tflags         FROM_EQ_ORG           publish
@@ -482,8 +487,8 @@ describe       TINY_FLOAT         Has small-font floating HTML - text obfuscatio
 
 
 # endless requests on the users list...
-header         __TO_EQ_FROM_1       ALL =~ /\nFrom: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+)*To: (?:[^\n]{0,80}<)?\1[>,\s\n]/ism
-header         __TO_EQ_FROM_2       ALL =~ /\nTo: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+)*From: (?:[^\n]{0,80}<)?\1[>,\s\n]/ism
+header         __TO_EQ_FROM_1       ALL =~ /\nFrom: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+){0,100}To: (?:[^\n]{0,80}<)?\1[>,\s\n]/ism
+header         __TO_EQ_FROM_2       ALL =~ /\nTo: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+){0,100}From: (?:[^\n]{0,80}<)?\1[>,\s\n]/ism
 meta           __TO_EQ_FROM         (__TO_EQ_FROM_1 || __TO_EQ_FROM_2)
 describe       __TO_EQ_FROM         To: same as From:
 #tflags         __TO_EQ_FROM         publish
@@ -495,23 +500,23 @@ describe       __TO_EQ_FROM         To: same as From:
 #    header        __GB_FROM_ADDR       From:addr =~ /(?<GB_FROM_ADDR>.*)/
 #    header        __SUBJ_HAS_FROM_1    Subject =~ /%{GB_FROM_ADDR}/i
 #else
-    header        __SUBJ_HAS_FROM_1    ALL =~ /\nFrom: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+)*Subject: [^\n]{0,100}\1[>,:\s\n]/ism
+    header        __SUBJ_HAS_FROM_1    ALL =~ /\nFrom: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+){0,100}Subject: [^\n]{0,100}\1[>,:\s\n]/ism
 #endif
 meta           FROM_IN_TO_AND_SUBJ  (__TO_EQ_FROM && __SUBJ_HAS_FROM_1) && !__HAS_LIST_ID 
 describe       FROM_IN_TO_AND_SUBJ  From address is in To and Subject
 tflags         FROM_IN_TO_AND_SUBJ  publish
 
-header         __SUBJ_HAS_TO_1      ALL =~ /\nTo: (?:[^\n<]{0,80}<)?([^\n\s>,]+)>?\n+(?:[^\n]{1,200}\n+)*Subject: [^\n]{0,100}\1[^a-z0-9]/ism
-header         __SUBJ_HAS_TO_2      ALL =~ /\nReceived:[^\n]{0,200} for <?([^\n\s>;]+)>?;(?:[^\n]+\n+)*Subject: [^\n]{0,100}\1[^a-z0-9]/ism
-header         __SUBJ_HAS_TO_3      ALL =~ /\nSubject:(?=[^\n]{0,200}@)[^\n]{0,200}([a-z][a-z0-9_.]{3,80}@(?:[a-z0-9_]{1,80}\.){1,4}[a-z]{2,30})(?:[^\n]+\n+)*To: [^\n]{0,100}\1[^a-z0-9.]/ism
+header         __SUBJ_HAS_TO_1      ALL =~ /\nTo: (?:[^\n<]{0,80}<)?([^\n\s>,]+)>?\n+(?:[^\n]{1,200}\n+){0,100}Subject: [^\n]{0,100}\1[^a-z0-9]/ism
+header         __SUBJ_HAS_TO_2      ALL =~ /\nReceived:[^\n]{0,200} for <?([^\n\s>;]+)>?;(?:[^\n]+\n+){0,100}Subject: [^\n]{0,100}\1[^a-z0-9]/ism
+header         __SUBJ_HAS_TO_3      ALL =~ /\nSubject:(?=[^\n]{0,200}@)[^\n]{0,200}([a-z][0-9_.]{0,77}[a-z0-9_.]{3}@(?:[a-z0-9_]{1,80}\.){1,4}[a-z]{2,30})(?:[^\n]+\n+){0,100}To: [^\n]{0,100}\1[^a-z0-9.]/ism
 meta           __TO_IN_SUBJ         (__SUBJ_HAS_TO_1 || __SUBJ_HAS_TO_2 || __SUBJ_HAS_TO_3)
 meta           TO_IN_SUBJ           __TO_IN_SUBJ && !__VIA_ML && !MISSING_MIMEOLE && !__THREAD_INDEX_GOOD && !__FSL_RELAY_GOOGLE && !__LCL__ENV_AND_HDR_FROM_MATCH && !__HS_SUBJ_RE_FW
 describe       TO_IN_SUBJ           To address is in Subject
 tflags         TO_IN_SUBJ           publish
 score          TO_IN_SUBJ           0.1
 
-header         __SUBJ_HAS_TOUSR_1   ALL =~ /\nTo: (?:[^\n<]{0,80}<)?([^@\n\s>,]+)@[^\n\s>;]+>?\n+(?:[^\n]{1,200}\n+)*Subject: [^\n]{0,100}\1[^a-z0-9]/ism
-header         __SUBJ_HAS_TOUSR_2   ALL =~ /\nReceived:[^\n]{0,200} for <?([^@\n\s>;]+)@[^\n\s>;]+>?;(?:[^\n]+\n+)*Subject: [^\n]{0,100}\1[^a-z0-9]/ism
+header         __SUBJ_HAS_TOUSR_1   ALL =~ /\nTo: (?:[^\n<]{0,80}<)?([^@\n\s>,]+)@[^\n\s>;]+>?\n+(?:[^\n]{1,200}\n+){0,100}Subject: [^\n]{0,100}\1[^a-z0-9]/ism
+header         __SUBJ_HAS_TOUSR_2   ALL =~ /\nReceived:[^\n]{0,200} for <?([^@\n\s>;]+)@[^\n\s>;]+>?;(?:[^\n]+\n+){0,100}Subject: [^\n]{0,100}\1[^a-z0-9]/ism
 meta           __TOUSR_IN_SUBJ      (__SUBJ_HAS_TOUSR_1 || __SUBJ_HAS_TOUSR_2) && !__TO_IN_SUBJ
 
 header         __SUBJ_HAS_ANY_EMAIL Subject =~ /\b[a-z][a-z0-9_.+]+@(?:[a-z][-a-z0-9]+\.)+[a-z]{2,8}\b/i
@@ -547,8 +552,8 @@ endif
 # Paul Stead on SA list 11/2014
 # ++ not liked by perl 5.8.x
 if can(Mail::SpamAssassin::Conf::perl_min_version_5010000)
-  header     __PDS_TO_EQ_FROM_NAME_1  ALL =~ /\nTo: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+)*From:\W+(\1)([^\n\w<]++<)?((?!\1)[^\n">]++)>?\n/ism
-  header     __PDS_TO_EQ_FROM_NAME_2  ALL =~ /\nFrom:\W+"([\w+.-]+\@[\w.-]+\.\w\w+)(?:[^\n\w<]{0,80}<)?((?!\1)[^\n">]++)>?\n+(?:[^\n]{1,100}\n+)*To: (?:[^\n<]{0,80}<)?(\1)>?/ism
+  header     __PDS_TO_EQ_FROM_NAME_1  ALL =~ /\nTo: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+){0,100}From:\W+(\1)([^\n\w<]++<)?((?!\1)[^\n">]++)>?\n/ism
+  header     __PDS_TO_EQ_FROM_NAME_2  ALL =~ /\nFrom:\W+(?>"([\w+.-]+\@[\w.-]+?\.\w\w+?)(?:[^\n\w<]{0,80}<)?((?!\1)[^\n">]++)>?\n+)(?:[^\n]{1,100}\n+){0,100}To: (?:[^\n<]{0,80}<)?(\1)>?/ism
 
   meta       PDS_TO_EQ_FROM_NAME      (__PDS_TO_EQ_FROM_NAME_1 || __PDS_TO_EQ_FROM_NAME_2) && !__HAS_SENDER 
   describe   PDS_TO_EQ_FROM_NAME      From: name same as To: address
@@ -575,8 +580,8 @@ header         __FROM_ALL_NUMS      From:addr =~ /^\d+@/
 header         __TO_ALL_NUMS        To:addr =~ /^\d+@/
 meta           __FM_TO_ALL_NUMS     __FROM_ALL_NUMS && __TO_ALL_NUMS
 
-header         __TO_EQ_FROM_DOM_1   ALL =~ /\nFrom: [^\n@]{0,80}@([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+)*To: [^\n]+@\1[>,\s\n]/ism
-header         __TO_EQ_FROM_DOM_2   ALL =~ /\nTo: [^\n@]{0,80}@([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+)*From: [^\n]+@\1[>,\s\n]/ism
+header         __TO_EQ_FROM_DOM_1   ALL =~ /\nFrom: [^\n@]{0,80}@([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+){0,100}To: [^\n]+@\1[>,\s\n]/ism
+header         __TO_EQ_FROM_DOM_2   ALL =~ /\nTo: [^\n@]{0,80}@([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+){0,100}From: [^\n]+@\1[>,\s\n]/ism
 meta           __TO_EQ_FROM_DOM     (__TO_EQ_FROM_DOM_1 || __TO_EQ_FROM_DOM_2)
 describe       __TO_EQ_FROM_DOM     To: domain same as From: domain
 
@@ -776,11 +781,15 @@ else
 endif
 
 # More from Ned
-header         NSL_RCVD_HELO_USER       Received =~ /helo[= ]user\)/i
+header         __NSL_RCVD_HELO_USER     Received =~ /helo[= ]user\)/i
+meta           NSL_RCVD_HELO_USER       __NSL_RCVD_HELO_USER
 describe       NSL_RCVD_HELO_USER       Received from HELO User
+score          NSL_RCVD_HELO_USER       2.500	# limit
 
-header         NSL_RCVD_FROM_USER       Received =~ /from User [\[\(]/
+header         __NSL_RCVD_FROM_USER     Received =~ /from User [\[\(]/
+meta           NSL_RCVD_FROM_USER       __NSL_RCVD_FROM_USER
 describe       NSL_RCVD_FROM_USER       Received from User
+score          NSL_RCVD_FROM_USER       0.500	# limit, has overlap
 
 
 # observed in spam 3/11/2010
@@ -1114,7 +1123,7 @@ meta        SUBJ_BROKEN_WORDS      __SUBJ_BROKEN_WORD > 1 && !__RP_MATCHES_RCVD 
 describe    SUBJ_BROKEN_WORDS      Subject contains multiple odd word breaks
 
 # felicity TVD_SUBJ_NUM_OBFU as subrule
-header      __TVD_SUBJ_NUM_OBFU    Subject =~ /[a-z]{3,}\d+[a-z]{2,}/i
+header      __TVD_SUBJ_NUM_OBFU    Subject =~ /[a-z]{3}\d+[a-z]{2}/i
 meta        __SUBJ_BRKN_WORDNUMS   __SUBJ_BROKEN_WORD && __TVD_SUBJ_NUM_OBFU
 ifplugin Mail::SpamAssassin::Plugin::DKIM
   meta      SUBJ_BRKN_WORDNUMS     __SUBJ_BRKN_WORDNUMS && !DKIM_SIGNED && !__TO___LOWER
@@ -1291,8 +1300,9 @@ score       UNSUB_GOOG_FORM      2.500	# limit
 tflags      UNSUB_GOOG_FORM      publish
 
 
-# another fill-a-form service
+# fill-a-form services, potential phishing sign
 uri         __FORMS_GLE              m;^https?://forms\.gle/[0-9a-z]{15,}$;i
+uri         __URI_JOTFORM            m;^https?://form\.jotform\.com/[0-9a-z]{10,};i
 
 # rotten S/O
 #meta        FORMS_GLE                __FORMS_GLE && !__HAS_X_BEEN_THERE && !__URI_DOTEDU && !__HAS_CAMPAIGN 
@@ -1418,7 +1428,7 @@ uri         __URI_GOOG_MC        /(?!(?-i:[Gg]oogle))google/i
 rawbody     __HTML_FONT_TINY_01      /font-size:\s{0,5}[0-4]px;/i
 rawbody     __HTML_FONT_TINY_02      /<font\s[^>]{0,80}size\s*=\s*["']?-(?:[2-9]|[1-9]\d+)["']?[^>]{0,80}>/i
 rawbody     __HTML_FONT_TINY_03      /<font\s[^>]{0,80}size\s*=\s*["']?-\d+["']?[^>]{0,80}>/i
-rawbody     __AC_TINY_FONT           /(?:font-size)\s*:\s*[1-3]\s*(?:em|p[tx]|%)?(?:\s*!important)?\s*[";]/i
+rawbody     __AC_TINY_FONT           /(?:font-size)\s*+:\s*+[1-3]\s*+(?:(?:em|p[tx]|%)\s*+)?(?:!important\s*+)?[";]/i
 meta        __HTML_FONT_TINY_NORDNS  (__HTML_FONT_TINY_01 || __HTML_FONT_TINY_02 || __AC_TINY_FONT) && __RDNS_NONE 
 meta        HTML_FONT_TINY_NORDNS    __HTML_FONT_TINY_NORDNS && !__HAS_CID 
 describe    HTML_FONT_TINY_NORDNS    Font too small to read, no rDNS
@@ -1426,14 +1436,16 @@ score       HTML_FONT_TINY_NORDNS    2.000	# limit
 
 body        __BODY_TEXT_LINE     /^\s*\S/
 tflags      __BODY_TEXT_LINE     multiple maxhits=3
-meta        __EMPTY_BODY         __BODY_TEXT_LINE < 2 && !__SMIME_MESSAGE
+# __BODY_TEXT_LINE counts a non-blank Subject as a line
+header      __NONEMPTY_SUBJ      Subject =~ /\S/
+meta        __EMPTY_BODY         (__BODY_TEXT_LINE - __NONEMPTY_SUBJ) < 1 && !__SMIME_MESSAGE
 # this hits 13% of masscheck corpus spam, 50% of that only scores 2 points
 meta        BODY_EMPTY           __EMPTY_BODY && !ALL_TRUSTED && !__MIME_ATTACHMENT && !__HAS_THREAD_INDEX && !__TO_EQ_FROM_DOM && !NO_RELAYS && !__PDF_ATTACH && !__HDR_RCVD_GOOGLE && !__MSGID_APPLEMAIL && !__XM_IPHONEMAIL 
 describe    BODY_EMPTY           No body text in message
 score       BODY_EMPTY           2.00	# limit
 
 
-meta        __BODY_URI_ONLY      __BODY_TEXT_LINE < 3 && __HAS_ANY_URI && !__SMIME_MESSAGE
+meta        __BODY_URI_ONLY      (__BODY_TEXT_LINE - __NONEMPTY_SUBJ) < 2 && __HAS_ANY_URI && !__SMIME_MESSAGE
 meta        BODY_URI_ONLY        __BODY_URI_ONLY && !__NOT_SPOOFED && !__TO_EQ_FROM_DOM && !__X_CRON_ENV && !__DKIM_EXISTS && !__VIA_ML && !__HAS_X_REF && !__RCD_RDNS_MX_MESSY && !__RCD_RDNS_MAIL_MESSY && !__RCD_RDNS_SMTP_MESSY && !__MSGID_JAVAMAIL && !__RP_MATCHES_RCVD && !__URI_GOOGLE_DRV 
 describe    BODY_URI_ONLY        Message body is only a URI in one line of text or for an image
 score       BODY_URI_ONLY        3.000   # limit
@@ -1443,7 +1455,7 @@ tflags      BODY_URI_ONLY        publish
 body        __SINGLE_WORD_LINE  /^\s?\S{1,60}\s?$/
 tflags      __SINGLE_WORD_LINE  multiple maxhits=2
 header      __SINGLE_WORD_SUBJ  Subject =~ /^\s*\S{1,60}\s*$/
-meta        __BODY_SINGLE_WORD    __BODY_TEXT_LINE < 3 && !__EMPTY_BODY && !__SMIME_MESSAGE && ((__SINGLE_WORD_LINE && !__SINGLE_WORD_SUBJ) || __SINGLE_WORD_LINE > 1)
+meta        __BODY_SINGLE_WORD    (__BODY_TEXT_LINE - __NONEMPTY_SUBJ) < 2 && !__EMPTY_BODY && !__SMIME_MESSAGE && ((__SINGLE_WORD_LINE && !__SINGLE_WORD_SUBJ) || __SINGLE_WORD_LINE > 1)
 meta        BODY_SINGLE_WORD    __BODY_SINGLE_WORD && !ALL_TRUSTED && !__HDRS_LCASE_KNOWN && !__FROM_ALL_NUMS && !__RCD_RDNS_SMTP
 describe    BODY_SINGLE_WORD    Message body is only one word (no spaces)
 score       BODY_SINGLE_WORD    2.500	# limit
@@ -2389,7 +2401,7 @@ tflags         URI_GOOGLE_PROXY       publish
 #meta           RPATH_NULL_CTCQ        __BOUNCE_RPATH_NULL && __CTYPE_CHARSET_QUOTED && !__VIA_ML && !__SUBJECT_ENCODED_QP && !ANY_BOUNCE_MESSAGE && !__DOS_HAS_LIST_UNSUB && !__TAG_EXISTS_STYLE && !__TAG_EXISTS_STYLE && !__HAS_THREAD_INDEX 
 #score          RPATH_NULL_CTCQ        2.000   # limit
 
-rawbody        __TENWORD_GIBBERISH    /^\s*(?:[a-z]+\s+){10}\.$/m
+rawbody        __TENWORD_GIBBERISH    /^\s*+(*SKIP)(?:[a-z]++\s++){10}\.$/m
 tflags         __TENWORD_GIBBERISH    multiple maxhits=21
 meta           TW_GIBBERISH_MANY      __TENWORD_GIBBERISH > 20
 describe       TW_GIBBERISH_MANY      Lots of gibberish text to spoof pattern matching filters
@@ -3268,13 +3280,13 @@ describe   EBAY_IMG_NOT_RCVD_EBAY      E-bay hosted image but message not from E
 tflags     EBAY_IMG_NOT_RCVD_EBAY      publish
 
 header     __HDR_RCVD_AMAZON           X-Spam-Relays-External =~ /\srdns=\S+\.amazon(?:ses)?\.com\s/
-header     __HDR_RCVD_AMAZON_HELO      X-Spam-Relays-External =~ /\srdns=\shelo=[^.]+\.smtp-out\.amazonses\.com\s/
+header     __HDR_RCVD_AMAZON_HELO      X-Spam-Relays-External =~ /\srdns=\shelo=(?:(?!\srdns=\shelo=[^.])[^.])+\.smtp-out\.amazonses\.com\s/
 uri        __URI_IMG_AMAZON            m,://[^/?]+\.(?:ssl-)?(?:images|media)-amazon\.com/.*\.(?:png|gif|jpe?g|webp)$,i
 uri        __URI_PRODUCT_AMAZON        m,://www\.amazon\.(?:com|co\.uk|[a-z][a-z])/dp/[a-z0-9]{10}/,i
 header     __FROM_NAME_AMAZONCOM       From:name =~ /\bamazon\.com\b/i
 
-header     __HDR_RCVD_OUTLOOK          X-Spam-Relays-External =~ /\srdns=[^.]+\.outbound\.protection\.outlook\.com\s/
-header     __HDR_RCVD_OUTLOOK_HELO     X-Spam-Relays-External =~ /\shelo=[^.]+\.outbound\.protection\.outlook\.com\s/
+header     __HDR_RCVD_OUTLOOK          X-Spam-Relays-External =~ /\srdns=(?:(?!\srdns=[^.])[^.])+\.outbound\.protection\.outlook\.com\s/
+header     __HDR_RCVD_OUTLOOK_HELO     X-Spam-Relays-External =~ /\shelo=(?:(?!\shelo=[^.])[^.])+\.outbound\.protection\.outlook\.com\s/
 
 # price alert site that leverages Amazon, avoid FPs
 header     __HDR_RCVD_KEEPA            X-Spam-Relays-External =~ /\srdns=\S+\.keepa\.com\s/
@@ -3400,7 +3412,7 @@ uri        __URI_IMG_JOOMCDN           m;://img\.joomcdn\.net/.+\.(?:jpe?g|gif|p
 uri        __URI_IMG_DHRESOURCE        m;://www\.dhresource\.com/.+\.(?:jpe?g|gif|png|webp);i
 uri        __URI_IMG_LEAADPERSONS      m;://www\.leaadpersons\.com/biz/.+\.(?:jpe?g|gif|png|webp);i
 uri        __URI_IMG_SENSILOEDPER      m;://www\.sensiloedper\.com/bizgstorage/.+\.(?:jpe?g|gif|png|webp);i
-uri        __URI_IMG_CWINDOWSNET       m;://[^.]{12,}\.(?:blob|web)\.core\.windows\.net/.+\.(?:jpe?g|gif|png|webp);i
+uri        __URI_IMG_CWINDOWSNET       m;://[^./]{12,}\.(?:blob|web)\.core\.windows\.net/.+\.(?:jpe?g|gif|png|webp);i
 
 
 meta       __URI_HOSTED_IMG            ( __URI_IMG_EBAY || __URI_IMG_AMAZON || __URI_IMG_ALICDN || __URI_IMG_WALMART || __URI_IMG_NEWEGG || __URI_IMG_SHOPIFY || __URI_IMG_YTIMG || __URI_IMG_JOOMCDN || __URI_IMG_WISH || __URI_IMG_STATICBG || __URI_IMG_CHANNYPIC || __URI_IMG_TOPHATTER || __URI_IMG_GBTCDN || __URI_IMG_LINKEDIN || __URI_IMG_TUMBLR || __URI_IMG_TAGSTAT || __URI_IMG_FACEBOOK || __URI_IMG_TARINGANET || __URI_IMG_BEBEE || __URI_IMG_EFUSERASSETS || __URI_IMG_IMGBOX_THUMB || __URI_IMG_500PXORG || __URI_IMG_WIXMP || __URI_IMG_POSTIMGCC || __URI_IMG_GTRACING || __URI_IMG_JOOMCDN || __URI_IMG_DHRESOURCE || __URI_IMG_CWINDOWSNET || __URI_IMG_LEAADPERSONS || __URI_IMG_SENSILOEDPER)
@@ -3690,6 +3702,12 @@ describe    GOOG_STO_EMAIL_PHISH       Possible phishing with google hosted cont
 score       GOOG_STO_EMAIL_PHISH       3.00	# limit
 tflags      GOOG_STO_EMAIL_PHISH       publish
 
+# observed in phishing (hosted redirect to avoid URIBLs), possibly hosting malware
+uri         __URI_GOOG_SHARE           m;^https?://share\.google/[a-z0-9]{10,};i
+meta        URI_GOOG_SHARE             __URI_GOOG_SHARE
+describe    URI_GOOG_SHARE             Possible phishing or malware content via Google Share
+score       URI_GOOG_SHARE             2.000	# limit
+tflags      URI_GOOG_SHARE             publish
 
 # download-a-file pitch, malware? 11/2020
 #header     CRAIGSLIST_DATING          Subject =~ /Sexy \w+ From Craigs?list/i
@@ -4268,7 +4286,7 @@ describe    URI_IPFSIO                 References Interplanetary File System PtP
 score       URI_IPFSIO                 3.500	# limit
 tflags      URI_IPFSIO                 publish
 
-uri         __URI_INFURAIPFSIO         m,//(?:[^@/]+@)?(?:[^.]+\.)?infura-ipfs\.io/ipfs/,i
+uri         __URI_INFURAIPFSIO         m,//(?:[^@/]+@)?(?:[^./]+\.)?infura-ipfs\.io/ipfs/,i
 meta        URI_INFURAIPFSIO           __URI_INFURAIPFSIO
 describe    URI_INFURAIPFSIO           References Interplanetary File System PtP content via infura-ipfs.io, likely phishing
 score       URI_INFURAIPFSIO           3.500	# limit
@@ -4280,20 +4298,20 @@ describe    URI_CLOUDFLAREIPFS         References Interplanetary File System PtP
 score       URI_CLOUDFLAREIPFS         3.500	# limit
 tflags      URI_CLOUDFLAREIPFS         publish
 
-uri         __URI_DWEBIPFS             m;//[^.]{50,}\.ipfs\.dweb\.link/;i
+uri         __URI_DWEBIPFS             m;//[^./]{50,}\.ipfs\.dweb\.link/;i
 meta        URI_DWEBIPFS               __URI_DWEBIPFS
 describe    URI_DWEBIPFS               References Interplanetary File System PtP content via dweb.link, likely phishing
 score       URI_DWEBIPFS               3.500	# limit
 tflags      URI_DWEBIPFS               publish
 
-uri         __URI_W3SIPFS1             m;//[^.]{50,}\.ipfs\.w3s\.link/;i
+uri         __URI_W3SIPFS1             m;//[^./]{50,}\.ipfs\.w3s\.link/;i
 uri         __URI_W3SIPFS2             m;//w3s\.link/ipfs/[^/?]{50};i
 meta        URI_W3SIPFS                __URI_W3SIPFS1 || __URI_W3SIPFS2
 describe    URI_W3SIPFS                References Interplanetary File System PtP content via w3s.link, likely phishing
 score       URI_W3SIPFS                3.500	# limit
 tflags      URI_W3SIPFS                publish
 
-uri         __URI_FLKIPFSXYZIPFS       m;//[^.]{50,}\.ipfs\.flk-ipfs\.xyz/;i
+uri         __URI_FLKIPFSXYZIPFS       m;//[^./]{50,}\.ipfs\.flk-ipfs\.xyz/;i
 meta        URI_FLKIPFSXYZIPFS         __URI_FLKIPFSXYZIPFS
 describe    URI_FLKIPFSXYZIPFS         References Interplanetary File System PtP content via flk-ipfs.xyz, likely phishing
 score       URI_FLKIPFSXYZIPFS         3.500	# limit
@@ -4331,8 +4349,8 @@ tflags      URI_GOOGDRAWPREVIEW        publish
 #score       MAILJET_PILIPOP_REDIR      1.000	# limit
 #tflags      MAILJET_PILIPOP_REDIR      publish
 
-header      __TO_EQ_CC_1               ALL =~ /\nCc: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+)*To: (?:[^\n]{0,80}<)?\1[>,\s\n]/ism
-header      __TO_EQ_CC_2               ALL =~ /\nTo: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+)*Cc: (?:[^\n]{0,80}<)?\1[>,\s\n]/ism
+header      __TO_EQ_CC_1               ALL =~ /\nCc: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+){0,100}To: (?:[^\n]{0,80}<)?\1[>,\s\n]/ism
+header      __TO_EQ_CC_2               ALL =~ /\nTo: (?:[^\n<]{0,80}<)?([^\n\s>]+)>?\n+(?:[^\n]{1,100}\n+){0,100}Cc: (?:[^\n]{0,80}<)?\1[>,\s\n]/ism
 meta        __TO_EQ_CC                 (__TO_EQ_CC_1 || __TO_EQ_CC_2)
 describe    __TO_EQ_CC                 To: same as Cc:
 
@@ -4489,7 +4507,7 @@ score      PMP_SPAM                    2.500	# limit
 tflags     PMP_SPAM                    publish
 
 ifplugin Mail::SpamAssassin::Plugin::MIMEHeader
-  mimeheader   __OBFU_HTML_ATTACH_RECHNUNG    Content-Type =~ m,\bapplication/octet-stream\b.+rechnung.*\.[a-z]?html?\b,i
+  mimeheader   __OBFU_HTML_ATTACH_RECHNUNG    Content-Type =~ m;\bapplication/octet-stream\b.{1,100}rechnung.{0,100}\.[a-z]?html?\b;i
 endif
 
 body       __RI_ZWNJ_OBFU              /[a-z0-9"'\s](?:\xf0\x9f\x87[\xa6-\xbf]\xe2\x80\x8c){2,}/i

@@ -58,7 +58,7 @@ BEGIN {
       FANN_TRAIN_INCREMENTAL FANN_TRAIN_QUICKPROP FANN_TRAIN_RPROP);
   }
 }
-use Storable qw(store retrieve);
+use Storable qw(retrieve);
 use File::Copy qw(copy);
 use File::Spec;
 use Errno qw(EXDEV);
@@ -76,7 +76,7 @@ sub info { my $msg = shift; Mail::SpamAssassin::Logger::info("NeuralNetwork: $ms
 sub finish {
   my $self = shift;
 
-  if ($self->{dbh}) {
+  if ($self->{dbh} && ($self->{_dbh_pid} || 0) == $$) {
     eval {
       local $SIG{PIPE} = 'IGNORE';
       $self->{dbh}->disconnect();
@@ -97,6 +97,10 @@ sub new {
   $self->register_eval_rule("check_neuralnetwork_ham", $Mail::SpamAssassin::Conf::TYPE_BODY_EVALS);
   $self->register_eval_rule("check_neuralnetwork", $Mail::SpamAssassin::Conf::TYPE_BODY_EVALS);
 
+  # learn after Bayes, which first makes every plugin forget a message that
+  # it has learned as the opposite class
+  $self->register_method_priority("learn_message", 1);
+
   return $self;
 }
 
@@ -114,6 +118,15 @@ Whether to use Neural Network, if it is available.
 
 Where NeuralNetwork plugin will store its data.
 
+Per-user files in this directory are named after the lowercased username.
+Every byte of the username other than C<a-z>, C<0-9> and C<< ._@~:,=+- >> is
+written as C<%XX> (uppercase hex), so each username maps to a single file name
+inside this directory.
+
+Without C<neuralnetwork_dsn>, the ids of the learned messages are kept here too,
+in C<seen-username.data>. If you remove the vocabulary file to start over,
+remove this file as well, otherwise the same messages are not learned again.
+
 =item neuralnetwork_min_text_len n (default: 256)
 
 Minimum number of characters of visible text required to run prediction or learning on a message.
@@ -128,10 +141,12 @@ Maximum token length considered when building the vocabulary and feature vectors
 
 =item neuralnetwork_vocab_cap n (default: 10000)
 
-Maximum number of vocabulary terms to retain; least-frequent terms are pruned when exceeded.
-Because the trained network is (by default) fully connected, its on-disk model size grows
-roughly as C<vocab_cap^1.5>, so raising this value has a superlinear effect on C<.model> file
-size. Values above 50000 are rejected.
+Maximum number of vocabulary terms to retain; the terms that best separate spam
+from ham (by chi-squared score) are kept when exceeded.
+The trained network has only about 30% of the possible connections, but its hidden
+layers grow with the vocabulary, so the size of the C<.model> file still grows
+roughly as C<vocab_cap^1.5>: about 3 MB for 10000 terms and 23 MB for 40000.
+The value must be between 1 and 50000; other values are rejected.
 
 =item neuralnetwork_cache_ttl n (default: 300)
 
@@ -179,12 +194,29 @@ Set to 0 to wait indefinitely.
 
 Delta value to apply to RPROP training replay loop.
 
+=item neuralnetwork_weight_prune_factor f (default: 0.5)
+
+After a periodic retrain, drop the vocabulary terms that have little influence
+on the network. A term is dropped when the L2 norm of its weights to the first
+hidden layer is below this factor multiplied by C<sqrt(hidden1 / inputs)>, where
+C<hidden1> is the number of neurons in the first hidden layer and C<inputs> is
+the number of vocabulary terms in the network. Higher values drop more terms.
+If any term is dropped, the network is retrained a second time on the remaining
+terms. Set to 0 to disable pruning.
+
 =item neuralnetwork_retrain_interval n (default: 100)
 
 Number of successful learn_message calls between forced full retrains of the
 neural network from the persisted vocabulary. After each retrain the
 incrementally-trained network is replaced with the freshly rebuilt one.
 Set to 0 to disable periodic retraining and keep online learning only.
+
+With C<neuralnetwork_dsn>, learned messages are kept in the training buffer and
+their terms are added to the vocabulary only when the network is retrained. If
+this is set to 0, that happens only when the buffer holds
+C<neuralnetwork_vocab_cap> different terms, or 20 times as many term entries in
+total, so new terms may take a long time to be used. A value greater than 0 is
+recommended with SQL.
 
 =item neuralnetwork_stopwords words (default: "the and for with that this from there their have be not but you your")
 
@@ -318,7 +350,7 @@ Use this rule to define finer-grained confidence tiers.
         if ($value !~ /^\d+$/) {
           return $Mail::SpamAssassin::Conf::INVALID_VALUE;
         }
-        if ($value > 50000) {
+        if ($value < 1 || $value > 50000) {
           return $Mail::SpamAssassin::Conf::INVALID_VALUE;
         }
         $self->{neuralnetwork_vocab_cap} = $value;
@@ -518,6 +550,7 @@ sub _text_to_features {
 
     # Read the vocabulary (format: { terms => {word => {total=>n,docs=>m,spam=>s,ham=>h}}, _doc_count => N, _spam_count => S, _ham_count => H })
     my %vocabulary = %{ $self->_load_vocabulary($conf, $nn_data_dir, $train) };
+    return if $train && $self->_sql_unavailable($conf);
 
     # Ensure we have enough spam and ham examples in the vocabulary
     my $min_spam = $conf->{neuralnetwork_min_spam_count};
@@ -576,7 +609,7 @@ sub _text_to_features {
       if (defined $conf->{neuralnetwork_dsn} && $self && $self->{dbh}) {
         # SQL vocabulary is updated via training-buffer flush at retrain time
       } else {
-        $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . lc($self->{main}->{username}) . '.data');
+        $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $self->_user_file_part() . '.data');
         $vocab_path = Mail::SpamAssassin::Util::untaint_file_path($vocab_path);
         eval {
           store(\%vocabulary, $vocab_path) or die "store failed";
@@ -642,9 +675,28 @@ sub _text_to_features {
 
 sub learn_message {
   my ($self, $params) = @_;
+
+  # the model lock is released here whatever way the learn ends, so that a die
+  # during it, such as the time limit's, does not leave the model locked
+  my $ret;
+  my $ok = eval { $ret = $self->_learn_message($params); 1 };
+  my $err = $@;
+  my $locked = delete $self->{locked_file};
+  $self->{main}->{locker}->safe_unlock($locked) if defined $locked;
+  die $err unless $ok;
+  return $ret;
+}
+
+sub _learn_message {
+  my ($self, $params) = @_;
   my $isspam = $params->{isspam};
   my $msg = $params->{msg};
   my $conf = $self->{main}->{conf};
+
+  # autolearn may have been called for another message, which was not learned
+  my $last_pms = delete $self->{last_pms};
+  my $autolearn = delete $self->{autolearn} && ($last_pms->{msg} // 0) == $msg;
+  undef $last_pms unless $autolearn;
 
   return unless $conf->{use_neuralnetwork};
   unless ($HAS_AI_FANN) {
@@ -653,15 +705,16 @@ sub learn_message {
   }
 
   $self->_init_sql_connection($conf) if defined $conf->{neuralnetwork_dsn};
+  if ($self->_sql_unavailable($conf)) {
+    info("SQL database not available, message not learned");
+    return 0;
+  }
   my $min_text_len = $conf->{neuralnetwork_min_text_len};
   my $learning_rate = $conf->{neuralnetwork_learning_rate};
   my $momentum = $conf->{neuralnetwork_momentum};
   my $train_epochs = $conf->{neuralnetwork_train_epochs};
   my $train_algorithm = $conf->{neuralnetwork_train_algorithm};
   my @training_data;
-  my $autolearn = defined $self->{autolearn};
-  my $last_pms  = $self->{last_pms};
-  $self->{last_pms} = $self->{autolearn} = undef;
 
   if ($autolearn && !$conf->{neuralnetwork_autolearn}) {
     dbg("autolearning disabled, quitting");
@@ -671,8 +724,10 @@ sub learn_message {
   my $msgid = $msg->get_msgid();
   $msgid //= $msg->generate_msgid();
 
-  # do not relearn messages
-  if($self->_is_msgid_in_neural_seen($msgid)) {
+  # do not relearn messages, unless they were learned as the opposite class
+  my $seen = $self->_is_msgid_in_neural_seen($msgid);
+  if ($seen && (!defined $isspam || $seen eq ($isspam ? 'S' : 'H')
+      || $self->{main}->{learn_no_relearn})) {
     dbg("Message $msgid found in neural_seen, skipping");
     return;
   }
@@ -681,6 +736,10 @@ sub learn_message {
   my $pms = ($last_pms && defined $last_pms->{main}) ? $last_pms : Mail::SpamAssassin::PerMsgStatus->new($self->{main}, $params->{msg});
   if (!defined $pms->{relays_internal} && !defined $pms->{relays_external}) {
     $pms->extract_message_metadata();
+  }
+  if ($seen) {
+    dbg("Message $msgid was learned as the opposite class, forgetting first");
+    return unless $self->forget_message({ msg => $msg });
   }
   my $nn_data_dir = $self->{main}->{conf}->{neuralnetwork_data_dir};
   unless (defined $nn_data_dir) {
@@ -715,12 +774,18 @@ sub learn_message {
     dbg("Cannot acquire lock on '$dataset_path', skipping learning");
     return;
   }
+  $self->{locked_file} = $dataset_path;
 
   # Extract the per-message token lists and labels
   my @email_token_lists = map { $_->{tokens} } @training_data;
   my @labels = map { $_->{label} } @training_data;
 
-  if (!defined $self->{neural_model} && -f $dataset_path) {
+  # Another process may have rebuilt the model since it was loaded, so load it
+  # again with its terms. Both are saved under the lock held here.
+  undef $self->{neural_model};
+  delete $self->{_model_vocab_cache};
+  delete $self->{_model_vocab_cache_t};
+  if (-f $dataset_path) {
     eval {
       $self->{neural_model} = AI::FANN->new_from_file($dataset_path);
       $self->{_neural_model_load_time} = time();
@@ -728,8 +793,6 @@ sub learn_message {
     } or do {
       dbg("Failed to load model before training: " . ($@ || 'unknown'));
     };
-  } elsif (!-f $dataset_path) {
-    undef $self->{neural_model};
   }
   # Invalidate vocabulary cache
   if (defined $self->{_vocab_cache}) {
@@ -745,14 +808,14 @@ sub learn_message {
   my ($feature_vectors, $vocab_size, $vocab_keys_ref) = _text_to_features($self, $self->{main}->{conf}, $nn_data_dir, $update_vocab, $isspam, undef, @email_token_lists);
 
   unless ($feature_vectors && @$feature_vectors) {
-    $locker->safe_unlock($dataset_path);
+    info("SQL database not available, message not learned")
+      if $self->_sql_unavailable($conf);
     return;
   }
 
   my $num_input = scalar(@{$feature_vectors->[0]{vec}});
   if ($num_input == 0) {
     dbg("No valid features found in message, skipping learning");
-    $locker->safe_unlock($dataset_path);
     return;
   }
 
@@ -766,7 +829,6 @@ sub learn_message {
     if (defined $msg && defined $msgid && length($msgid) > 0) {
       $self->_save_msgid_to_neural_seen($msgid, $isspam);
     }
-    $locker->safe_unlock($dataset_path);
     return 1;
   }
 
@@ -783,7 +845,6 @@ sub learn_message {
       if (defined $msg && defined $msgid && length($msgid) > 0) {
         $self->_save_msgid_to_neural_seen($msgid, $isspam);
       }
-      $locker->safe_unlock($dataset_path);
       return 0;
     }
   }
@@ -802,7 +863,11 @@ sub learn_message {
   my ($network, $network_rebuilt) = $self->_get_or_create_network(
     $conf, $nn_data_dir, $dataset_path,
     $num_input, $num_hidden1, $num_hidden2, $num_output_neurons,
-    $buffer_spam_count, $buffer_ham_count, $train_algorithm);
+    $buffer_spam_count, $buffer_ham_count, $train_algorithm, $vocab_keys_ref);
+  if ($self->_sql_unavailable($conf)) {
+    info("SQL database not available, message not learned");
+    return 0;
+  }
 
   # When _retrain_from_vocabulary couldn't supply a balanced training set
   # (training buffer one-sided) and no existing model is in memory or on disk,
@@ -814,7 +879,6 @@ sub learn_message {
     if (defined $msg && defined $msgid && length($msgid) > 0) {
       $self->_save_msgid_to_neural_seen($msgid, $isspam);
     }
-    $locker->safe_unlock($dataset_path);
     return 1;
   }
 
@@ -872,6 +936,10 @@ sub learn_message {
     $self->_periodic_retrain_if_needed($conf, $nn_data_dir, $network,
       $vocab_for_balance{_learns_since_retrain},
       $locked_num_input, $locked_vocab_keys_ref, $rb_needs_retrain);
+  if ($self->_sql_unavailable($conf)) {
+    info("SQL database not available, model not saved");
+    return 0;
+  }
 
   # Use the cleared buffer returned by a successful retrain,
   # or fall back to the current in-memory buffer.
@@ -881,7 +949,7 @@ sub learn_message {
 
   my $model_saved = $self->_save_model_atomic(
     $network, $dataset_path, $lock1_mtime,
-    $locked_vocab_keys_ref, $locked_num_input, $nn_data_dir, $locker);
+    $locked_vocab_keys_ref, $locked_num_input, $nn_data_dir);
 
   if ($model_saved) {
     dbg("Model saved to '$dataset_path' (input:$locked_num_input)");
@@ -915,23 +983,36 @@ sub forget_message {
     dbg("Message $msgid found in neural_seen (flag=$flag), forgetting");
     $self->{forgetting} = 1;
 
-    unless ($self->{main}->{conf}->{neuralnetwork_dsn} =~ /^dbi:/i) {
-      dbg("It's not possible to forget a message if neuralnetwork_dsn has not been configured");
-      return;
-    }
+    # the tokens of URIs, HTML and other parts need the metadata and the
+    # handlers, as in learning
+    my $pms = Mail::SpamAssassin::PerMsgStatus->new($self->{main}, $msg);
+    $pms->extract_message_metadata();
 
     # Decrement vocabulary counts for tokens in this message
-    my $tokens_ref = $self->_extract_features_from_message(undef, $conf, $msg);
+    my $tokens_ref = $self->_extract_features_from_message($pms, $conf, $msg);
+    $pms->finish();
+
+    if (!defined $conf->{neuralnetwork_dsn}) {
+      $self->{forgetting} = undef;
+      return $self->_forget_from_file($conf, $msgid, $flag, $tokens_ref);
+    }
 
     my $deleted_count = 0;
-    if (ref $tokens_ref eq 'ARRAY' && @$tokens_ref) {
+    # the vocabulary counts do not have the tokens of a buffered message yet
+    my $buffered = $self->_delete_from_training_buffer($flag, $tokens_ref);
+    if (!defined $buffered) {
+      info("Cannot access the training buffer, message $msgid not forgotten");
+      $self->{forgetting} = undef;
+      return 0;
+    }
+    if (!$buffered && ref $tokens_ref eq 'ARRAY' && @$tokens_ref) {
         my %token_total;
         foreach my $t (@$tokens_ref) {
           $token_total{$t}++;
         }
 
         my $is_spam = ($flag eq 'S') ? 1 : 0;
-        eval {
+        my $decremented = eval {
           $self->{dbh}->begin_work();
 
           my $update_sql = "
@@ -976,8 +1057,13 @@ sub forget_message {
         } or do {
           my $err = $@ || 'unknown';
           eval { $self->{dbh}->rollback() if !$self->{dbh}{AutoCommit} };
-          dbg("Failed to decrement vocabulary during forget: $err");
+          info("Cannot update the vocabulary, message $msgid not forgotten: $err");
+          0;
         };
+        if (!$decremented) {
+          $self->{forgetting} = undef;
+          return 0;
+        }
     }
 
     my $del_sql = "
@@ -1004,16 +1090,17 @@ sub forget_message {
       delete $self->{_file_vocab_cache_time}{$lc_user};
     }
 
-    # Vocabulary terms were removed, retrain so the model stays consistent
-    if ($deleted_count > 0) {
+    # Training data was removed, retrain so the model stays consistent
+    my $model_rebuilt = 0;
+    if ($deleted_count > 0 || $buffered) {
       my $nn_data_dir  = Mail::SpamAssassin::Util::untaint_file_path($conf->{neuralnetwork_data_dir});
-      my $dataset_path = File::Spec->catfile($nn_data_dir, 'fann-' . $lc_user . '.model');
+      my $dataset_path = $self->_model_path($nn_data_dir);
       if (-d $nn_data_dir && -f $dataset_path) {
         my $full_vocab_ref  = $self->_load_vocabulary_from_sql($username);
         my $full_terms      = ref($full_vocab_ref) eq 'HASH' ? ($full_vocab_ref->{terms} || {}) : {};
         my $full_vocab_size = scalar keys %$full_terms;
         if ($full_vocab_size > 0) {
-          my ($rebuilt) = eval { $self->_retrain_from_vocabulary($conf, $nn_data_dir, $full_vocab_size) };
+          my ($rebuilt, $rebuilt_keys) = eval { $self->_retrain_from_vocabulary($conf, $nn_data_dir, $full_vocab_size) };
           if (!$rebuilt) {
             dbg("NeuralNetwork: Retrain after forget failed: " . ($@ || 'undef'));
           } else {
@@ -1044,27 +1131,35 @@ sub forget_message {
                   _rename_or_copy($tmp_path, $dataset_path)
                     or die "rename/copy failed: $!";
                   $tmp_path = undef;
-                  1;
+                  $model_rebuilt = 1;
                 } or do {
                   info("NeuralNetwork: Could not persist retrained model after forget: " . ($@ || 'unknown'));
                   unlink($tmp_path) if defined $tmp_path && -f $tmp_path;
                 };
-                my $new_vocab_keys = [ sort keys %$full_terms ];
-                if (defined $conf->{neuralnetwork_dsn} && $self->{dbh}) {
-                  $self->_save_model_vocab_to_sql($new_vocab_keys);
-                } else {
-                  $self->_save_model_vocab($new_vocab_keys, $nn_data_dir);
+                # the terms must be those of the model on disk
+                if ($model_rebuilt) {
+                  if (defined $conf->{neuralnetwork_dsn} && $self->{dbh}) {
+                    $self->_save_model_vocab_to_sql($rebuilt_keys);
+                  } else {
+                    $self->_save_model_vocab($rebuilt_keys, $nn_data_dir);
+                  }
+                  $self->{neural_model}            = $rebuilt;
+                  $self->{_neural_model_load_time} = time();
+                  delete $self->{_model_vocab_cache};
+                  delete $self->{_model_vocab_cache_t};
+                  info("NeuralNetwork: Retrained model with " . scalar(@$rebuilt_keys) . " vocabulary terms after forget");
                 }
-                $self->{neural_model}            = $rebuilt;
-                $self->{_neural_model_load_time} = time();
-                delete $self->{_model_vocab_cache};
-                info("NeuralNetwork: Retrained model with $full_vocab_size vocabulary terms after forget");
                 $locker->safe_unlock($dataset_path);
               }
             }
           }
         }
       }
+    }
+
+    # otherwise rebuild the model at the next learn
+    if (!$model_rebuilt && $conf->{neuralnetwork_retrain_interval} > 0) {
+      $self->_save_meta($conf, undef, $conf->{neuralnetwork_retrain_interval}, undef, 0);
     }
 
     $self->{forgetting} = undef;
@@ -1135,7 +1230,7 @@ sub neuralnetwork_dump_database {
   if ($toks) {
     my $terms = $vocabulary->{terms} || {};
     foreach my $term (sort keys %$terms) {
-      next if defined $regex && $term !~ /$regex/o;
+      next if defined $regex && $term !~ /$regex/;
       my $t = $terms->{$term} || {};
       my $out_term = utf8::is_utf8($term) ? encode('UTF-8', $term) : $term;
       printf($template, 0.0, $t->{total} || 0, $t->{spam} || 0, $t->{docs} || 0,
@@ -1182,6 +1277,8 @@ sub check_neuralnetwork_ham {
 
 sub check_neuralnetwork {
   my ($self, $pms, $body, $low, $high) = @_;
+  $low  //= 0.0;
+  $high //= 1.0;
 
   _check_neuralnetwork($self, $pms);
   my $pred = $pms->{neuralnetwork_prediction};
@@ -1195,11 +1292,45 @@ sub _chi2_score {
   my ($spam, $ham, $total_spam, $total_ham) = @_;
   my $total = $total_spam + $total_ham;
   return 0 unless $total > 0;
+  # a term cannot be in more messages than there are, but SQL rows saved by
+  # older versions counted every occurrence
+  $spam = $total_spam if $spam > $total_spam;
+  $ham  = $total_ham  if $ham  > $total_ham;
   my $total_spam_noterm = $total_spam - $spam;
   my $total_ham_noterm = $total_ham  - $ham;
   my $denom = ($spam+$ham) * ($total - $spam - $ham) * $total_spam * $total_ham;
   return 0 unless $denom > 0;
   return ($total * ($spam*$total_ham_noterm - $ham*$total_spam_noterm)**2) / $denom;
+}
+
+# Returns the terms sorted from the most to the least discriminative
+# (chi-squared score, then total count).
+sub _rank_terms {
+  my ($terms, $spam_docs, $ham_docs) = @_;
+  my %scores = map {
+    $_ => _chi2_score($terms->{$_}{spam} || 0, $terms->{$_}{ham} || 0,
+                      $spam_docs || 1, $ham_docs || 1)
+  } keys %$terms;
+  my @ranked = sort {
+    $scores{$b} <=> $scores{$a}
+      || ($terms->{$b}{total} || 0) <=> ($terms->{$a}{total} || 0)
+      || $a cmp $b
+  } keys %$terms;
+  return @ranked;
+}
+
+# Returns the sorted terms for a model. If they are more than $vocab_cap, the
+# lowest ranked ones are left out, down to 90% of the cap.
+sub _terms_within_cap {
+  my ($vocabulary, $vocab_cap) = @_;
+  my $terms = $vocabulary->{terms} || {};
+  my @kept = keys %$terms;
+  if (@kept > $vocab_cap) {
+    @kept = _rank_terms($terms, $vocabulary->{_spam_count}, $vocabulary->{_ham_count});
+    splice(@kept, int($vocab_cap * 0.9) || 1);
+  }
+  @kept = sort @kept;
+  return @kept;
 }
 
 # Prune vocabulary to keep only the top $vocab_cap terms ranked by chi-squared
@@ -1215,25 +1346,10 @@ sub _prune_vocabulary {
   # prune is triggered.
   my $prune_target = int($vocab_cap * 0.9) || 1;
 
-  my $spam_docs = $vocabulary->{_spam_count} || 1;
-  my $ham_docs  = $vocabulary->{_ham_count}  || 1;
-
   # Score every term by chi-squared discriminativeness and keep the best
-  my %scores;
-  for my $w (keys %{$terms}) {
-    $scores{$w} = _chi2_score(
-      $terms->{$w}{spam} || 0,
-      $terms->{$w}{ham}  || 0,
-      $spam_docs, $ham_docs
-    );
-  }
-
-  my %kept;
-  for my $w (sort { $scores{$b} <=> $scores{$a} } keys %{$terms}) {
-    last if scalar keys %kept >= $prune_target;
-    $kept{$w} = $terms->{$w};
-  }
-  my @pruned = grep { !exists $kept{$_} } keys %{$terms};
+  my @ranked = _rank_terms($terms, $vocabulary->{_spam_count}, $vocabulary->{_ham_count});
+  my @pruned = splice(@ranked, $prune_target);
+  my %kept = map { $_ => $terms->{$_} } @ranked;
   $vocabulary->{terms} = \%kept;
 
   if (@pruned && defined $self->{main}->{conf}->{neuralnetwork_dsn} && ($self->{main}->{conf}->{neuralnetwork_dsn} =~ /^dbi:/i)) {
@@ -1324,8 +1440,9 @@ sub _retrain_from_vocabulary {
     my $vocab_ref = $self->_load_vocabulary_from_sql($self->{main}->{username});
     %vocabulary = %{$vocab_ref} if ref($vocab_ref) eq 'HASH';
   }
+  return if $self->_sql_unavailable($conf);
   if (!keys %{$vocabulary{terms} || {}}) {
-    my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . lc($self->{main}->{username}) . '.data');
+    my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $self->_user_file_part() . '.data');
     if (-f $vocab_path) {
       eval {
         my $ref = retrieve($vocab_path);
@@ -1346,9 +1463,9 @@ sub _retrain_from_vocabulary {
     @vocab_keys = @$restricted_keys_ref;
     $vocab_size = scalar @vocab_keys;
   } else {
-    @vocab_keys = sort keys %{$terms};
-    my $actual_size = scalar @vocab_keys;
-    return unless $actual_size == $vocab_size;
+    return unless scalar(keys %{$terms}) == $vocab_size;
+    @vocab_keys = _terms_within_cap(\%vocabulary, $conf->{neuralnetwork_vocab_cap});
+    $vocab_size = scalar @vocab_keys;
   }
 
   my $spam_docs = $vocabulary{_spam_count} || 1;
@@ -1518,6 +1635,19 @@ sub _retrain_from_vocabulary {
 
 # Rename $src to $dst atomically. Falls back to copy+unlink when rename(2)
 # fails with EXDEV (src and dst on different filesystems).
+# Storable's store() empties the file before it writes and removes the file
+# when the write dies, for example on the time limit.  This one writes a new
+# file beside the old one and renames it over the old one.
+sub store {
+  my ($ref, $path) = @_;
+  my $tmp = "$path.new.$$";
+  return 1 if eval { Storable::store($ref, $tmp) && rename($tmp, $path) };
+  my $err = $@;
+  unlink($tmp);
+  die $err if $err ne '';
+  return 0;
+}
+
 sub _rename_or_copy {
   my ($src, $dst) = @_;
   return 1 if rename($src, $dst);
@@ -1526,55 +1656,64 @@ sub _rename_or_copy {
   return copy($src, $dst) && unlink($src);
 }
 
-# Returns indices of inputs whose L2 norm of outgoing weights to hidden-1
-# meets or exceeds $threshold. Reads weights via a temp FANN save file since
-# AI::FANN does not expose a direct weight-access API.
+# Returns the number of hidden-1 neurons and the indices of inputs whose L2
+# norm of outgoing weights to hidden-1 meets or exceeds $factor times
+# sqrt(hidden1/inputs).  The topology is read from a temp FANN save file since
+# AI::FANN does not expose a direct weight-access API.  The network may be
+# sparse, so every connection is mapped using its recorded source neuron.
+# Returns all inputs if the model cannot be parsed.
 sub _prune_inputs_by_weight_norm {
-  my ($network, $num_input, $num_hidden1, $threshold) = @_;
+  my ($network, $num_input, $factor) = @_;
+  my @all = (0 .. $num_input - 1);
 
   my ($tmpfile, $fh) = Mail::SpamAssassin::Util::secure_tmpfile();
   unless (defined $tmpfile) {
     dbg("_prune_inputs_by_weight_norm: could not create temp file");
-    return 0 .. $num_input - 1;
+    return (0, @all);
   }
   close $fh;
-  my $save_ok = eval { $network->save($tmpfile); 1 };
-  unless ($save_ok) {
-    dbg("_prune_inputs_by_weight_norm: save failed: " . ($@ || 'unknown'));
-    unlink $tmpfile;
-    return 0 .. $num_input - 1;
-  }
 
-  my $conn_line;
-  open(my $rfh, '<', $tmpfile) or do {
-    dbg("_prune_inputs_by_weight_norm: open failed: $!");
-    unlink $tmpfile;
-    return 0 .. $num_input - 1;
-  };
-  while (<$rfh>) { if (/^connections/) { $conn_line = $_; last } }
-  close $rfh;
-  unlink $tmpfile;
-
-  unless (defined $conn_line) {
-    dbg("_prune_inputs_by_weight_norm: no connections line in saved model");
-    return 0 .. $num_input - 1;
-  }
-
-  my @weights = ($conn_line =~ /\([^,]+,\s*([-+eE\d.]+)\)/g);
-  # Connections are grouped by destination hidden-1 neuron.
-  # Group h occupies positions h*(num_input+1) .. (h+1)*(num_input+1)-1.
-  # Position i within each group is weight from input i.
-  my @norms;
-  for my $i (0 .. $num_input - 1) {
-    my $sq = 0;
-    for my $h (0 .. $num_hidden1 - 1) {
-      my $w = $weights[$h * ($num_input + 1) + $i] // 0;
-      $sq += $w * $w;
+  my %line;
+  my $ok = eval {
+    $network->save($tmpfile);
+    open(my $rfh, '<', $tmpfile) or die "open failed: $!";
+    while (<$rfh>) {
+      $line{$1} = $_ if /^(layer_sizes|neurons|connections)\b/;
     }
-    $norms[$i] = sqrt($sq);
+    close $rfh;
+    1;
+  };
+  my $err = $@;
+  unlink $tmpfile;
+  unless ($ok && keys %line == 3) {
+    dbg("_prune_inputs_by_weight_norm: cannot read saved model: " . ($err || 'missing data'));
+    return (0, @all);
   }
 
-  return grep { $norms[$_] >= $threshold } 0 .. $num_input - 1;
+  # layer sizes and source indices include the bias neuron of each layer
+  my ($sizes) = $line{layer_sizes} =~ /=\s*([\d ]+)/;
+  my @layers = split ' ', ($sizes // '');
+  my @fan_in = ($line{neurons} =~ /\((\d+),/g);
+  my @conns  = ($line{connections} =~ /\((\d+),\s*([-+eE\d.]+)\)/g);
+  unless (@layers >= 3 && $layers[0] == $num_input + 1) {
+    dbg("_prune_inputs_by_weight_norm: unexpected network topology");
+    return (0, @all);
+  }
+  my $num_hidden1 = $layers[1] - 1;
+
+  # input neurons have no incoming connections, so hidden-1 comes first
+  my @sq = (0) x $num_input;
+  my $pos = 0;
+  for my $n ($layers[0] .. $layers[0] + $num_hidden1 - 1) {
+    for (1 .. $fan_in[$n] // 0) {
+      my ($src, $w) = @conns[$pos, $pos + 1];
+      $pos += 2;
+      $sq[$src] += $w * $w if defined $w && $src < $num_input;
+    }
+  }
+
+  my $thresh = $factor * sqrt($num_hidden1 / $num_input);
+  return ($num_hidden1, grep { sqrt($sq[$_]) >= $thresh } @all);
 }
 
 sub _check_neuralnetwork {
@@ -1593,8 +1732,14 @@ sub _check_neuralnetwork {
   if(exists $pms->{neuralnetwork_prediction}) {
     return;
   }
+  # run once per message, whatever the outcome
+  $pms->{neuralnetwork_prediction} = undef;
 
   $self->_init_sql_connection($conf) if defined $conf->{neuralnetwork_dsn};
+  if ($self->_sql_unavailable($conf)) {
+    dbg("SQL database not available, skipping prediction");
+    return;
+  }
   my $min_text_len = $conf->{neuralnetwork_min_text_len};
   my $spam_threshold = $conf->{neuralnetwork_spam_threshold};
   my $ham_threshold  = $conf->{neuralnetwork_ham_threshold};
@@ -1608,6 +1753,10 @@ sub _check_neuralnetwork {
   my $tokens_ref = $self->_extract_features_from_message($pms, $conf, $msg);
 
   my $nn_data_dir = $self->{main}->{conf}->{neuralnetwork_data_dir};
+  unless (defined $nn_data_dir) {
+    info("neuralnetwork_data_dir not set, skipping prediction");
+    return;
+  }
   $nn_data_dir = Mail::SpamAssassin::Util::untaint_file_path($nn_data_dir);
   if (not -d $nn_data_dir) {
     $pms->{neuralnetwork_prediction} = undef;
@@ -1640,6 +1789,10 @@ sub _check_neuralnetwork {
     }
 
     my $file_mode = 0666 & ~umask();
+
+    # the cached terms belong to the previous model
+    delete $self->{_model_vocab_cache};
+    delete $self->{_model_vocab_cache_t};
 
     my $loaded = eval { AI::FANN->new_from_file($dataset_path) };
     if ($loaded && $loaded->num_outputs() == 1) {
@@ -1840,11 +1993,10 @@ sub _init_sql_connection {
   my ($self, $conf) = @_;
 
   # Reconnect in each child process to prevent SQL protocol state corruption
+  # Do not disconnect an inherited handle: that would close the session which
+  # the parent still owns.  InactiveDestroy makes dropping it safe.
   if ($self->{dbh} && ($self->{_dbh_pid} || 0) != $$) {
-    eval {
-      local $SIG{PIPE} = 'IGNORE';
-      $self->{dbh}->disconnect();
-    };
+    $self->{dbh}{InactiveDestroy} = 1;
     undef $self->{dbh};
   }
 
@@ -1864,6 +2016,11 @@ sub _init_sql_connection {
     if ($dsn =~ /^dbi:mysql/i) {
       $attrs{mysql_enable_utf8mb4} = 1;
     }
+    # Without this SQLite returns bytes, and a term with other than ASCII
+    # characters is not equal to the same term of a message
+    if ($dsn =~ /^dbi:SQLite/i) {
+      $attrs{sqlite_unicode} = 1;
+    }
     $self->{dbh} = DBI->connect($dsn, $username, $password, \%attrs);
     # use SET NAMES in case the DSN or server default differs.
     if ($dsn =~ /^dbi:(?:mysql)/i) {
@@ -1878,6 +2035,14 @@ sub _init_sql_connection {
     warn "NeuralNetwork: SQL connection failed: $err\n";
     undef $self->{dbh};
   };
+}
+
+# True if SQL is configured but there is no connection: it was not possible to
+# connect, or a query failed. The files of the backend without SQL must not be
+# used instead, since the model belongs to the terms in SQL.
+sub _sql_unavailable {
+  my ($self, $conf) = @_;
+  return $conf->{neuralnetwork_dsn} && !$self->{dbh};
 }
 
 sub _create_vocabulary_table {
@@ -1938,10 +2103,13 @@ sub _save_msgid_to_neural_seen {
   my ($self, $msgid, $isspam) = @_;
   return unless defined $msgid && length($msgid) > 0;
 
-  # XXX Save to file-based neural_seen if no SQL configured
-  if (!defined $self->{main}->{conf}->{neuralnetwork_dsn} || !$self->{dbh}) {
+  if (!defined $self->{main}->{conf}->{neuralnetwork_dsn}) {
+    my $seen = $self->_load_seen_file() or return;
+    $seen->{$msgid} = $isspam ? 'S' : 'H';
+    $self->_save_seen_file($seen);
     return;
   }
+  return unless $self->{dbh};
 
   eval {
     # Flag: 'S' for spam, 'H' for ham
@@ -1989,10 +2157,11 @@ sub _is_msgid_in_neural_seen {
   my ($self, $msgid) = @_;
   return unless defined $msgid && length($msgid) > 0;
 
-  # XXX Save to file-based neural_seen if no SQL configured
-  if (!defined $self->{main}->{conf}->{neuralnetwork_dsn} || !$self->{dbh}) {
-    return;
+  if (!defined $self->{main}->{conf}->{neuralnetwork_dsn}) {
+    my $seen = $self->_load_seen_file();
+    return $seen ? $seen->{$msgid} : undef;
   }
+  return unless $self->{dbh};
 
   my $type;
   eval {
@@ -2015,11 +2184,107 @@ sub _is_msgid_in_neural_seen {
   return $type;
 }
 
+# Returns the path of a per-user file in neuralnetwork_data_dir
+sub _data_file {
+  my ($self, $prefix) = @_;
+  my $dir = $self->{main}->{conf}->{neuralnetwork_data_dir};
+  return unless defined $dir && -d $dir;
+  return untaint_file_path(File::Spec->catfile($dir, $prefix . '-' . $self->_user_file_part() . '.data'));
+}
+
+# Without SQL, the ids of the learned messages are kept in a per-user file.
+# Returns the msgid => flag hash, or undef if it cannot be read, so that an
+# unreadable file is never overwritten with an empty one.
+sub _load_seen_file {
+  my ($self) = @_;
+  my $path = $self->_data_file('seen') or return;
+  return {} unless -f $path;
+  my $seen = eval { retrieve($path) };
+  return $seen if ref($seen) eq 'HASH';
+  info("Cannot read $path: " . ($@ || 'invalid data'));
+  return;
+}
+
+sub _save_seen_file {
+  my ($self, $seen) = @_;
+  my $path = $self->_data_file('seen') or return 0;
+  return 1 if eval { store($seen, $path) };
+  info("Cannot write $path: " . ($@ || $!));
+  return 0;
+}
+
+# Removes a learned message from the file-backed vocabulary and training
+# buffer.  Returns true on success.
+sub _forget_from_file {
+  my ($self, $conf, $msgid, $flag, $tokens_ref) = @_;
+  my $nn_data_dir = $conf->{neuralnetwork_data_dir};
+  my $vocab_path = $self->_data_file('vocabulary') or return 0;
+  my $model_path = untaint_file_path($self->_model_path($nn_data_dir));
+
+  my $locker = $self->{main}->{locker};
+  unless ($locker->safe_lock($model_path, $conf->{neuralnetwork_lock_timeout})) {
+    info("Cannot acquire lock on '$model_path', message $msgid not forgotten");
+    return 0;
+  }
+
+  my $ok = eval {
+    my $seen = $self->_load_seen_file() or die "cannot read the seen file\n";
+    # without a vocabulary there is nothing to subtract
+    my $vocab = -f $vocab_path ? retrieve($vocab_path) : {};
+    die "invalid vocabulary\n" unless ref($vocab) eq 'HASH';
+    my $class = $flag eq 'S' ? 'spam' : 'ham';
+
+    # keep the terms used by the trained model, even if no message has them
+    my %in_model = map { $_ => 1 } @{ $self->_load_model_vocab($nn_data_dir) || [] };
+    my $terms = $vocab->{terms} ||= {};
+    my %count;
+    $count{$_}++ for @$tokens_ref;
+    for my $t (keys %count) {
+      my $e = $terms->{$t} or next;
+      my %dec = (total => $count{$t}, docs => 1, $class => 1);
+      for my $k (keys %dec) {
+        my $v = ($e->{$k} || 0) - $dec{$k};
+        $e->{$k} = $v > 0 ? $v : 0;
+      }
+      delete $terms->{$t} unless $in_model{$t} || grep { $_ } values %$e;
+    }
+    for my $k ('_doc_count', "_${class}_count") {
+      $vocab->{$k}-- if ($vocab->{$k} || 0) > 0;
+    }
+
+    # URIs are not compared, see _delete_from_training_buffer
+    my $key = sub { join("\0", sort grep { !/^[UD]\*/ } @{ $_[0] || [] }) };
+    my $slots = ($vocab->{_tbuf} || {})->{$class} || [];
+    my $wanted = $key->($tokens_ref);
+    for my $i (reverse 0 .. $#$slots) {
+      next unless $key->($slots->[$i]{tokens}) eq $wanted;
+      splice(@$slots, $i, 1);
+      last;
+    }
+
+    # rebuild the model at the next learn
+    $vocab->{_learns_since_retrain} = $conf->{neuralnetwork_retrain_interval}
+      if $conf->{neuralnetwork_retrain_interval} > 0;
+
+    store($vocab, $vocab_path) or die "cannot write the vocabulary: $!\n";
+    delete $seen->{$msgid};
+    $self->_save_seen_file($seen) or die "cannot write the seen file\n";
+    1;
+  };
+  info("Cannot forget message $msgid: " . ($@ || 'unknown')) unless $ok;
+  $locker->safe_unlock($model_path);
+
+  delete $self->{_file_vocab_cache};
+  delete $self->{_file_vocab_cache_time};
+  delete $self->{_last_train_vocab};
+  return $ok ? 1 : 0;
+}
+
 sub _save_vocabulary_to_sql {
   my ($self, $term_deltas, $username) = @_;
   return unless $self->{dbh} && defined $term_deltas && ref($term_deltas) eq 'HASH';
 
-  $username //= $self->{main}->{username};
+  $username = lc($username // $self->{main}->{username});
 
   eval {
     return unless scalar keys %{$term_deltas};
@@ -2084,41 +2349,55 @@ sub _save_vocabulary_to_sql {
 }
 
 # Caps the SQL-backed vocabulary at neuralnetwork_vocab_cap rows per user,
-# keeping the highest total_count terms.
+# keeping the most discriminative terms.  Rows used by the trained model are
+# never deleted here: the next periodic retrain leaves out the ones that rank
+# too low, and they are deleted after that.
 sub _prune_vocabulary_sql {
   my ($self, $username) = @_;
   return unless $self->{dbh};
-  $username //= $self->{main}->{username};
+  $username = lc($username // $self->{main}->{username});
 
   my $vocab_cap = $self->{main}->{conf}->{neuralnetwork_vocab_cap};
   return unless $vocab_cap && $vocab_cap > 0;
 
   eval {
-    my $del_sql = "
-      DELETE FROM neural_vocabulary
-      WHERE username = ?
-        AND keyword NOT IN (
-          SELECT keyword FROM (
-            SELECT keyword FROM neural_vocabulary
-            WHERE username = ?
-            ORDER BY total_count DESC
-            LIMIT ?
-          ) AS keep_terms
-        )
-    ";
-    my $sth = $self->{dbh}->prepare($del_sql);
-    $sth->execute(lc($username), lc($username), $vocab_cap);
-    my $pruned = $sth->rows();
-    $pruned = 0 if !defined $pruned || $pruned < 0;
-    dbg("Pruned SQL vocabulary for user $username to $vocab_cap terms" .
-        ($pruned ? " (removed $pruned)" : ""));
+    my $dbh = $self->{dbh};
+    my ($count) = $dbh->selectrow_array(
+      "SELECT COUNT(*) FROM neural_vocabulary WHERE username = ?", undef, $username);
+    return 1 unless $count > $vocab_cap;
+
+    my ($spam_docs, $ham_docs) = $dbh->selectrow_array(
+      "SELECT SUM(CASE WHEN flag = 'S' THEN 1 ELSE 0 END),
+              SUM(CASE WHEN flag = 'H' THEN 1 ELSE 0 END)
+       FROM neural_seen WHERE username = ?", undef, $username);
+
+    my $rows = $dbh->selectall_arrayref(
+      "SELECT keyword, total_count, spam_count, ham_count, model_position
+       FROM neural_vocabulary WHERE username = ?", undef, $username);
+    my %terms = map {
+      $_->[0] => { total => $_->[1], spam => $_->[2], ham => $_->[3], pos => $_->[4] }
+    } @$rows;
+
+    # prune to 90% of the cap, as _prune_vocabulary does
+    my @ranked = _rank_terms(\%terms, $spam_docs, $ham_docs);
+    my @drop = grep { !defined $terms{$_}{pos} }
+                 splice(@ranked, int($vocab_cap * 0.9) || 1);
+
+    $dbh->begin_work();
+    my $sth = $dbh->prepare(
+      "DELETE FROM neural_vocabulary WHERE username = ? AND keyword = ?");
+    $sth->execute($username, $_) for @drop;
+    $dbh->commit();
+
     if (defined $self->{_vocab_cache}) {
       delete $self->{_vocab_cache}{$username};
       delete $self->{_vocab_cache_time}{$username};
     }
+    dbg("Pruned SQL vocabulary for user $username: removed " . scalar(@drop) . " of $count terms");
     1;
   } or do {
     my $err = $@ || 'unknown';
+    eval { $self->{dbh}->rollback() if !$self->{dbh}{AutoCommit} };
     dbg("Failed to prune SQL vocabulary: $err");
   };
 }
@@ -2134,7 +2413,9 @@ sub _merge_slots_to_vocabulary {
     my %seen;
     for my $tok (@{ $slot->{tokens} || [] }) {
       $deltas{$tok}{total} = ($deltas{$tok}{total} || 0) + 1;
-      $deltas{$tok}{docs}  = ($deltas{$tok}{docs}  || 0) + 1 unless $seen{$tok}++;
+      # the other counts are per message, not per occurrence
+      next if $seen{$tok}++;
+      $deltas{$tok}{docs}  = ($deltas{$tok}{docs}  || 0) + 1;
       if ($class eq 'spam') { $deltas{$tok}{spam} = ($deltas{$tok}{spam} || 0) + 1 }
       else                  { $deltas{$tok}{ham}  = ($deltas{$tok}{ham}  || 0) + 1 }
     }
@@ -2150,6 +2431,63 @@ sub _flush_training_buffer {
     my $slots = $tbuf->{$class} || [];
     $self->_merge_slots_to_vocabulary($slots, $class) if @$slots;
   }
+}
+
+# Deletes the slot of a message from the SQL training buffer. A slot has no
+# message-id, so it is found by its tokens. The tokens of URIs are not compared,
+# since plugins may add other URIs when a message is scanned and auto-learned.
+# Returns 1 if a slot was deleted, 0 if the message is not in the buffer and
+# undef on error, when it is not known whether the message was counted.
+sub _delete_from_training_buffer {
+  my ($self, $flag, $tokens_ref) = @_;
+  return 0 unless $self->{dbh} && ref($tokens_ref) eq 'ARRAY' && @$tokens_ref;
+
+  my @where = (lc($self->{main}->{username}), $flag eq 'S' ? 'spam' : 'ham');
+  my %counts;
+  for my $token (@$tokens_ref) {
+    my $t = $token;
+    utf8::encode($t) if utf8::is_utf8($t);  # some drivers return bytes
+    $counts{$t}++ if $t !~ /^[UD]\*/;
+  }
+
+  # a learn must not move the buffer to the vocabulary in the meantime
+  my $conf = $self->{main}->{conf};
+  my $locker = $self->{main}->{locker};
+  my $model_path = untaint_file_path($self->_model_path($conf->{neuralnetwork_data_dir}));
+  my $locked = eval { $locker->safe_lock($model_path, $conf->{neuralnetwork_lock_timeout}) };
+  if (!$locked) {
+    dbg("Cannot acquire lock on '$model_path': " . ($@ || 'timeout'));
+    return;
+  }
+
+  my $deleted = 0;
+  my $ok = eval {
+    my %slots;
+    my $sth = $self->{dbh}->prepare(
+      "SELECT slot, token, count FROM neural_training_buffer WHERE username=? AND class=?"
+    );
+    $sth->execute(@where);
+    while (my ($slot, $token, $count) = $sth->fetchrow_array()) {
+      next if $token =~ /^[UD]\*/;
+      utf8::encode($token) if utf8::is_utf8($token);
+      $slots{$slot}{same}++ if $count == ($counts{$token} || 0);
+      $slots{$slot}{all}++;
+    }
+    for my $slot (sort { $b <=> $a } keys %slots) {
+      my $same = $slots{$slot}{same} || 0;
+      next unless $same == $slots{$slot}{all} && $same == keys %counts;
+      $self->{dbh}->do(
+        "DELETE FROM neural_training_buffer WHERE username=? AND class=? AND slot=?",
+        undef, @where, $slot
+      );
+      $deleted = 1;
+      last;
+    }
+    1;
+  };
+  dbg("Failed to delete from the training buffer: " . ($@ || 'unknown')) unless $ok;
+  $locker->safe_unlock($model_path);
+  return $ok ? $deleted : undef;
 }
 
 # Returns true if the SQL training buffer has enough staged tokens to warrant
@@ -2408,6 +2746,8 @@ sub _load_vocabulary_from_sql {
     dbg("Pre-check query failed: " . ($@ || 'unknown'));
     undef $self->{dbh};
   };
+  # do not cache the result of a failed query
+  return \%vocabulary unless $self->{dbh};
 
   my $conf     = $self->{main}->{conf};
   my $min_spam = $conf->{neuralnetwork_min_spam_count};
@@ -2452,6 +2792,7 @@ sub _load_vocabulary_from_sql {
     dbg("Failed to load vocabulary from SQL: $err");
     undef $self->{dbh};
   };
+  return \%vocabulary unless $self->{dbh};
 
   # Cache the vocabulary with timestamp
   $self->{_vocab_cache}{$username} = \%vocabulary;
@@ -2539,9 +2880,22 @@ sub _load_model_vocab_from_sql {
   return $vocab_ref;
 }
 
+# Returns the lowercased username as a single file name component for the
+# per-user files in neuralnetwork_data_dir: every byte other than
+# [a-z0-9._@~:,=+-] is written as %XX, so '/' and '\' cannot leave the
+# directory and distinct usernames never share a file.  Names made only of
+# those characters keep the file names they had before.
+sub _user_file_part {
+  my ($self) = @_;
+  my $user = lc($self->{main}->{username} // '');
+  utf8::encode($user) if utf8::is_utf8($user);
+  $user =~ s/([^a-z0-9._\@~:,=+-])/sprintf('%%%02X', ord($1))/ge;
+  return $user;
+}
+
 sub _model_vocab_path {
   my ($self, $nn_data_dir) = @_;
-  return File::Spec->catfile($nn_data_dir, 'model-vocab-' . lc($self->{main}->{username}) . '.data');
+  return File::Spec->catfile($nn_data_dir, 'model-vocab-' . $self->_user_file_part() . '.data');
 }
 
 # the cached model and vocabulary are per user (spamd serves many in turn)
@@ -2554,11 +2908,15 @@ sub signal_user_changed {
   undef $self->{_neural_model_load_time};
   delete $self->{_model_vocab_cache};
   delete $self->{_model_vocab_cache_t};
+  delete $self->{_vocab_cache};
+  delete $self->{_vocab_cache_time};
+  delete $self->{_file_vocab_cache};
+  delete $self->{_file_vocab_cache_time};
 }
 
 sub _model_path {
   my ($self, $nn_data_dir) = @_;
-  return File::Spec->catfile($nn_data_dir, 'fann-' . lc($self->{main}->{username}) . '.model');
+  return File::Spec->catfile($nn_data_dir, 'fann-' . $self->_user_file_part() . '.model');
 }
 
 sub _get_visible_text {
@@ -2603,7 +2961,11 @@ sub _load_meta {
     } or dbg("Failed to load SQL meta: " . ($@ || 'unknown'));
     return { _learns_since_retrain => $counter, _tbuf => \%buf };
   } else {
-    my $vocab = $self->{_last_train_vocab} // {};
+    my $vocab = $self->{_last_train_vocab};
+    if (!$vocab) {
+      my $dir = $conf->{neuralnetwork_data_dir};
+      $vocab = defined $dir ? $self->_load_vocabulary($conf, untaint_file_path($dir), 1) : {};
+    }
     my $tb = ref($vocab->{_tbuf}) eq 'HASH'
       ? $vocab->{_tbuf} : { spam => [], ham => [] };
     return { _learns_since_retrain => $vocab->{_learns_since_retrain} || 0,
@@ -2670,7 +3032,7 @@ sub _save_meta {
   } else {
     eval {
       my $username   = lc($self->{main}->{username});
-      my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $username . '.data');
+      my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $self->_user_file_part() . '.data');
       $vocab_path    = Mail::SpamAssassin::Util::untaint_file_path($vocab_path);
       if (-f $vocab_path) {
         my $ref = retrieve($vocab_path);
@@ -2727,7 +3089,7 @@ sub _load_vocabulary {
     }
 
     if (!keys %{$vocabulary{terms} || {}}) {
-      my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $username . '.data');
+      my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $self->_user_file_part() . '.data');
       if (-f $vocab_path) {
         eval {
           my $ref = retrieve($vocab_path);
@@ -2755,7 +3117,7 @@ sub _load_vocabulary {
 
 sub _save_model_atomic {
   my ($self, $network, $dataset_path, $lock1_mtime,
-      $locked_vocab_keys_ref, $locked_num_input, $nn_data_dir, $locker) = @_;
+      $locked_vocab_keys_ref, $locked_num_input, $nn_data_dir) = @_;
 
   my $tmp_path;
   my $file_mode   = 0666 & ~umask();
@@ -2774,7 +3136,6 @@ sub _save_model_atomic {
     if (defined $tmp_path && -f $tmp_path) {
       unlink($tmp_path) or info("Cannot remove temp model file '$tmp_path': $!");
     }
-    $locker->safe_unlock($dataset_path);
     return 0;
   }
 
@@ -2816,7 +3177,6 @@ sub _save_model_atomic {
       unlink($tmp_path) or info("Cannot remove temp model file '$tmp_path': $!");
     }
   };
-  $locker->safe_unlock($dataset_path);
   return $model_saved;
 }
 
@@ -2839,14 +3199,22 @@ sub _periodic_retrain_if_needed {
     # Buffer rows are kept intact for use as the training batch inside
     # _retrain_from_vocabulary; they are deleted after all retrains complete.
     my $meta = $self->_load_meta($conf);
-    $self->_flush_training_buffer($meta->{_tbuf})
-      if ref($meta->{_tbuf}) eq 'HASH';
+    # Flush only if the retrain can consume the buffer: it needs messages of
+    # both classes and the minimum counts.  Otherwise the rows are kept and the
+    # next learn would add them to the vocabulary again.
     my $vref = $self->_load_vocabulary_from_sql($username);
-    my $terms = ref($vref) eq 'HASH' ? ($vref->{terms} || {}) : {};
-    @current_vocab_keys = sort keys %$terms;
+    if (@{ $meta->{_tbuf}{spam} } && @{ $meta->{_tbuf}{ham} }
+        && $vref->{_spam_count} >= $conf->{neuralnetwork_min_spam_count}
+        && $vref->{_ham_count}  >= $conf->{neuralnetwork_min_ham_count}) {
+      $self->_flush_training_buffer($meta->{_tbuf});
+      $vref = $self->_load_vocabulary_from_sql($username);
+    }
+    # Rows of the previous model are not pruned from SQL, so the vocabulary can
+    # have more terms than the cap.
+    @current_vocab_keys = _terms_within_cap($vref, $conf->{neuralnetwork_vocab_cap});
     $current_vocab_size = scalar @current_vocab_keys;
   } else {
-    my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $username . '.data');
+    my $vocab_path = File::Spec->catfile($nn_data_dir, 'vocabulary-' . $self->_user_file_part() . '.data');
     $vocab_path    = Mail::SpamAssassin::Util::untaint_file_path($vocab_path);
     if (-f $vocab_path) {
       my $ref = eval { retrieve($vocab_path) };
@@ -2861,23 +3229,19 @@ sub _periodic_retrain_if_needed {
       "(interval=$retrain_interval, current_vocab_size=$current_vocab_size)");
 
   if ($current_vocab_size > 0) {
-    my ($fresh, $fresh_keys) = $self->_retrain_from_vocabulary($conf, $nn_data_dir, $current_vocab_size);
+    my ($fresh, $fresh_keys) = $self->_retrain_from_vocabulary(
+        $conf, $nn_data_dir, $current_vocab_size, \@current_vocab_keys);
     if (defined $fresh) {
       my @actual_keys = ($fresh_keys && @$fresh_keys) ? @$fresh_keys : @current_vocab_keys;
       my $actual_size = scalar @actual_keys;
 
       my $prune_factor = $conf->{neuralnetwork_weight_prune_factor};
       if ($prune_factor > 0) {
-        my $nh1 = int(sqrt($current_vocab_size) + 0.5);
-        $nh1 = 8 if $nh1 < 8;
-        my $init_norm    = sqrt($nh1 / $current_vocab_size);
-        my $prune_thresh = $prune_factor * $init_norm;
-        my @keep_idx     = _prune_inputs_by_weight_norm($fresh, $current_vocab_size, $nh1, $prune_thresh);
-        my $pruned       = $current_vocab_size - scalar @keep_idx;
-        dbg(sprintf("Periodic retrain weight-norm prune: thresh=%.4f pruned=%d/%d",
-            $prune_thresh, $pruned, $current_vocab_size));
+        my ($nh1, @keep_idx) = _prune_inputs_by_weight_norm($fresh, $actual_size, $prune_factor);
+        my $pruned = $actual_size - scalar @keep_idx;
+        dbg("Periodic retrain weight-norm prune: hidden1=$nh1 pruned=$pruned/$actual_size");
         if ($pruned > 0 && $pruned < $current_vocab_size) {
-          my @pruned_keys        = @current_vocab_keys[@keep_idx];
+          my @pruned_keys = @actual_keys[@keep_idx];
           my ($pruned_fresh, $pruned_fresh_keys) = $self->_retrain_from_vocabulary(
               $conf, $nn_data_dir, scalar @pruned_keys, \@pruned_keys);
           if (defined $pruned_fresh) {
@@ -2977,9 +3341,14 @@ sub _run_balanced_replay {
 sub _get_or_create_network {
   my ($self, $conf, $nn_data_dir, $dataset_path,
       $num_input, $num_hidden1, $num_hidden2, $num_output_neurons,
-      $buffer_spam_count, $buffer_ham_count, $train_algorithm) = @_;
+      $buffer_spam_count, $buffer_ham_count, $train_algorithm, $vocab_keys_ref) = @_;
 
-  if (defined $self->{neural_model}
+  # A network can only be kept for the same terms in the same order. After
+  # pruning, other terms can have the same count.
+  my $model_vocab = $self->_load_model_vocab($nn_data_dir) || [];
+  my $same_vocab  = join("\0", @$model_vocab) eq join("\0", @$vocab_keys_ref);
+
+  if (defined $self->{neural_model} && $same_vocab
       && $self->{neural_model}->num_inputs()  == $num_input
       && $self->{neural_model}->num_outputs() == $num_output_neurons) {
     return ($self->{neural_model}, 0);
@@ -2999,9 +3368,9 @@ sub _get_or_create_network {
       dbg("Model output size mismatch (got $model_outputs, expected $num_output_neurons); " .
           "discarding stale model");
       undef $existing_network;
-    } elsif ($model_size != $num_input) {
-      dbg("Vocabulary size changed ($num_input vs model $model_size); " .
-          "discarding stale model so ring-buffer retrain uses the full vocabulary");
+    } elsif ($model_size != $num_input || !$same_vocab) {
+      dbg("Vocabulary changed ($num_input terms vs model $model_size); " .
+          "discarding stale model so ring-buffer retrain uses the current terms");
       undef $existing_network;
     } else {
       # Saturation check: if the model outputs an identical value for an all-zeros
@@ -3028,7 +3397,7 @@ sub _get_or_create_network {
   my $min_spam = $conf->{neuralnetwork_min_spam_count};
   my $min_ham  = $conf->{neuralnetwork_min_ham_count};
   if ($sc >= $min_spam && $hc >= $min_ham) {
-    ($network) = $self->_retrain_from_vocabulary($conf, $nn_data_dir, $num_input);
+    ($network) = $self->_retrain_from_vocabulary($conf, $nn_data_dir, $num_input, $vocab_keys_ref);
   }
   if (!defined $network && $buffer_spam_count > 0 && $buffer_ham_count > 0) {
     # Blank-network fallback: logistic regression (no hidden layers) so that

@@ -2,7 +2,7 @@
 
 use lib '.'; use lib 't';
 use SATest; sa_t_init("rcvd_parser");
-use Test::More tests => 151;
+use Test::More tests => 186;
 use strict;
 
 # format is:
@@ -172,11 +172,22 @@ my %data = (
   'from m165.4superdeals.biz (softdnserr [::ffff:64.235.238.165]) by mail.cs.helsinki.fi with esmtp; Sun, 17 Aug 2003 19:30:42 +0300' =>
   '[ ip=64.235.238.165 rdns= helo=m165.4superdeals.biz by=mail.cs.helsinki.fi ident= envfrom= id= auth= msa=0 ]',
 
+  # an IPv4-mapped IPv6 address in hexadecimal
+  'from b.example.net (b.example.net [IPv6:::ffff:ac7:32]) by a.example.org (Postfix) with ESMTP id 4ABC12DEG for <u@example.org>; Wed, 23 Dec 2026 00:59:00 +0000' =>
+  '[ ip=10.199.0.50 rdns=b.example.net helo=b.example.net by=a.example.org ident= envfrom= id=4ABC12DEG auth= msa=0 ]',
+
+  'from b.example.net (b.example.net [IPv6:0:0:0:0:0:FFFF:CB00:7109]) by a.example.org (Postfix) with ESMTP id 4ABC12DEG for <u@example.org>; Wed, 23 Dec 2026 00:59:00 +0000' =>
+  '[ ip=203.0.113.9 rdns=b.example.net helo=b.example.net by=a.example.org ident= envfrom= id=4ABC12DEG auth= msa=0 ]',
+
   'from hotmail.com (bay1-f95.bay1.hotmail.com [65.54.245.95]) by Daffy.timing.com;' =>
   '[ ip=65.54.245.95 rdns=bay1-f95.bay1.hotmail.com helo=hotmail.com by=Daffy.timing.com ident= envfrom= id= auth= msa=0 ]',
 
   'from 24.8.231.233 by by1fd.bay1.hotmail.msn.com with HTTP; Wed, 17 Mar 2004 02:12:31 GMT' =>
   '[ ip=24.8.231.233 rdns= helo= by=by1fd.bay1.hotmail.msn.com ident= envfrom= id= auth=HTTP msa=0 ]',
+
+  #Bug 7391
+  'from 198.51.100.7 ([198.51.100.7]) by webmail.example.com (Horde Framework) with HTTPS; Mon, 06 Feb 2017 13:00:50 +0100' =>
+  '[ ip=198.51.100.7 rdns= helo= by=webmail.example.com ident= envfrom= id= auth=HTTPS msa=0 ]',
 
   'from hotmail.com (something.com [65.54.245.95]) at just after 10pm by Daffy.timing.com on a Friday (CrazyMTA) (envelope-from <foo@example.com>) with TFTP' =>
   '[ ip=65.54.245.95 rdns=something.com helo=hotmail.com by=Daffy.timing.com ident= envfrom=foo@example.com id= auth= msa=0 ]',
@@ -195,6 +206,13 @@ my %data = (
 
   'from adsl-207-213-27-129.dsl.lsan03.pacbell.net (HELO merlin.net.au) (Owner50@207.213.27.129) by totor.example.net with SMTP; 10 Nov 2003 06:30:34 -0000' =>
   '[ ip=207.213.27.129 rdns=adsl-207-213-27-129.dsl.lsan03.pacbell.net helo=merlin.net.au by=totor.example.net ident=Owner50 envfrom= id= auth= msa=0 ]',
+
+  #Bug 5907
+  'from host.example.net (HELO [192.168.0.136]) (sender@[198.51.100.7]) (envelope-sender <sender@example.net>) by mx.example.com (WP-SMTPD) with SMTP for <user@example.com>; 9 May 2008 12:17:25 +0200' =>
+  '[ ip=198.51.100.7 rdns=host.example.net helo=!192.168.0.136! by=mx.example.com ident=sender envfrom=sender@example.net id= auth= msa=0 ]',
+
+  'from [198.51.100.7] (HELO [192.168.0.136]) by mx.example.com (CommuniGate Pro SMTP 5.1.13) with ESMTPS id 9843045 for user@example.com; Wed, 09 Apr 2008 02:31:33 +0700' =>
+  '[ ip=198.51.100.7 rdns= helo=!192.168.0.136! by=mx.example.com ident= envfrom= id=9843045 auth= msa=0 ]',
 
   'from imo-m01.mx.aol.com ([64.12.136.4] verified) by xxx.com (CommuniGate Pro SMTP 4.1.8) with ESMTP id 875522 for yyy@xxx.com; Tue, 03 Feb 2004 08:37:38 -0800' =>
   '[ ip=64.12.136.4 rdns=imo-m01.mx.aol.com helo=imo-m01.mx.aol.com by=xxx.com ident= envfrom= id=875522 auth= msa=0 ]',
@@ -249,6 +267,15 @@ my %data = (
 
   'from unknown (HELO [81.64.159.45]) ([81.64.159.45]) (envelope-sender <xyz@example.org>) by 212.198.2.120 (qmail-ldap-1.03) with SMTP for <zyx@somewhere.net>; 28 Nov 2003 20:44:45 -0000' =>
   '[ ip=81.64.159.45 rdns= helo=!81.64.159.45! by=212.198.2.120 ident= envfrom=xyz@example.org id= auth= msa=0 ]',
+
+  'from mta.example.net ([192.0.2.3]) (envelope-sender <esmtps@example.net>) by qmail-mta02 (qmail-qmail-1.0.0) with ESMTPS for <user@example.net>; 3 Mar 2021 17:42:22 -0000' =>
+  '[ ip=192.0.2.3 rdns=mta.example.net helo=mta.example.net by=qmail-mta02 ident= envfrom=esmtps@example.net id= auth= msa=0 ]',
+
+  'from mail.example.com ([192.0.2.119]) by esa.example.org with ESMTP/TLS/TLS_AES_256_GCM_SHA384; 08 Dec 2026 09:05:51 -0300' =>
+  '[ ip=192.0.2.119 rdns=mail.example.com helo=mail.example.com by=esa.example.org ident= envfrom= id= auth= msa=0 ]',
+
+  'from User ([192.0.2.80]) by mail.example.edu with ESMTP; Tue, 21 Jul 2009 15:48:27 -0400' =>
+  '[ ip=192.0.2.80 rdns= helo=User by=mail.example.edu ident= envfrom= id= auth= msa=0 ]',
 
   'from mx10.topofferz.net (HELO ) (69.6.60.10) by blazing.fooooo.org with SMTP; 3 Mar 2004 20:34:38 -0000' =>
   '[ ip=69.6.60.10 rdns=mx10.topofferz.net helo= by=blazing.fooooo.org ident= envfrom= id= auth= msa=0 ]',
@@ -467,6 +494,13 @@ my %data = (
   'from [94.79.161.130] by 3capp-webde-bs01.dlan.cinetic.de (via HTTP); Tue, 11 Nov 2014 20:32:34 +0100' => 
   '[ ip=94.79.161.130 rdns= helo= by=3capp-webde-bs01.dlan.cinetic.de ident= envfrom= id= auth=HTTP msa=0 ]',
 
+  #Bug 8359
+  'from 198.51.100.7:58047 by cmpweb10.aul.t-online.de with HTTP/1.1 (Lisa V8-4-3-2.0 on API V5-57-2-0); Fri, 28 Nov 25 15:01:16 +0100' =>
+  '[ ip=198.51.100.7 rdns= helo= by=cmpweb10.aul.t-online.de ident= envfrom= id= auth=HTTP msa=0 ]',
+
+  '(from mas22.example.net [198.51.100.7]) by mas22.example.net (MOS 3.8.6-GA) with HTTP/1.1 id EXI76566 (AUTH user); Sat, 7 Feb 2009 20:42:15 +0200 (IST)' =>
+  '[ ip=198.51.100.7 rdns= helo= by=mas22.example.net ident= envfrom= id=EXI76566 auth=HTTP msa=0 ]',
+
   #Bug 7213
   'from mail1-backend.DDDD.com (LHLO mail2-backend.DDDD.com) (10.2.2.20) by mail3-backend.DDDD.com with LMTP; Thu, 18 Jun 2015 16:50:56 -0700 (PDT)' =>
   '[ ip=10.2.2.20 rdns=mail1-backend.DDDD.com helo=mail2-backend.DDDD.com by=mail3-backend.DDDD.com ident= envfrom= id= auth= msa=0 ]',
@@ -476,6 +510,89 @@ my %data = (
 
   'from 192-0-2-1.isp.example ([192.0.2.1]:43502 helo=ehlo.thunderbird.net) by mail.customer.example with essmtpa  (TLS1.3) tls TLS_AES_128_GCM_SHA256 (Exim 4.99.1) (envelope-from <customer@customer.example>) id 1vfyfh-000000085oY-23Kr for mailbox@external.example; Wed, 14 Jan 2026 11:04:20 +0000' =>
   '[ ip=192.0.2.1 rdns=192-0-2-1.isp.example helo=ehlo.thunderbird.net by=mail.customer.example ident= envfrom=customer@customer.example intl=0 id=1vfyfh-000000085oY-23Kr auth=esmtpsa msa=0 ]',
+
+  # text in an envelope address may be an attacker's, not the server's
+  'from mail.example.net (mail.example.net [198.51.100.7]) by mx.example.org (Postfix) with ESMTP id CCE812A20EFF for <"user+ with ESMTPA x"@example.org>; Tue, 1 Dec 2026 10:03:54 +0000' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=mail.example.net by=mx.example.org ident= envfrom= intl=0 id=CCE812A20EFF auth= msa=0 ]',
+
+  'from mail.example.net (mail.example.net [198.51.100.7]) by mx.example.org (Postfix) with ESMTP id CCE812A20EFF for <"user+ with local for x"@example.org>; Tue, 1 Dec 2026 10:03:54 +0000' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=mail.example.net by=mx.example.org ident= envfrom= intl=0 id=CCE812A20EFF auth= msa=0 ]',
+
+  'from mail.example.net (mail.example.net [198.51.100.7]) by mx.example.org (Postfix) with ESMTP id CCE812A20EFF for <"user+ [10.0.0.1] Exim"@example.org>; Tue, 1 Dec 2026 10:03:54 +0000' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=mail.example.net by=mx.example.org ident= envfrom= intl=0 id=CCE812A20EFF auth= msa=0 ]',
+
+  'from mail.example.net ([198.51.100.7]) by mx.example.org with esmtp (Exim 4.98.2) (envelope-from <"a with ESSMTPA x"@example.net>) id 1xYEC2-0000000004X-2uNA for user@example.org; Tue, 1 Dec 2026 10:03:54 +0000' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=mail.example.net by=mx.example.org ident= envfrom="a!with!ESSMTPA!x"@example.net intl=0 id=1xYEC2-0000000004X-2uNA auth= msa=0 ]',
+
+  'from helo.example.net (host.example.net [198.51.100.7] (may be forged)) by mx.example.org (8.18.2/8.18.2) with ESMTP id 5B1ATG2h1776104 for <user+Exim@example.org>; Tue, 1 Dec 2026 10:03:54 +0000' =>
+  '[ ip=198.51.100.7 rdns=host.example.net helo=helo.example.net by=mx.example.org ident= envfrom= intl=0 id=5B1ATG2h1776104 auth= msa=0 ]',
+
+  # the word "authenticated" in an address is not the server's note
+  'from unknown (HELO mail.example.net) ([198.51.100.7]) (envelope-sender <authenticated@example.net>) by mx.example.org (qmail-ldap-1.03) with SMTP for <user@example.org>; 5 Dec 2026 08:00:00 -0000' =>
+  '[ ip=198.51.100.7 rdns= helo=mail.example.net by=mx.example.org ident= envfrom=authenticated@example.net intl=0 id= auth= msa=0 ]',
+
+  'from mail.example.net ([198.51.100.7]) by mx.example.org with esmtp (Exim 4.98.2) (envelope-from <authenticated@example.net>) id 1xYZgy-000000000zc-1iqj for byron@example.org; Sat, 05 Dec 2026 08:00:00 +0000' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=mail.example.net by=mx.example.org ident= envfrom=authenticated@example.net intl=0 id=1xYZgy-000000000zc-1iqj auth= msa=0 ]',
+
+  # a certificate name may be an attacker's text too
+  'from mail.example.net (mail.example.net [198.51.100.7]) (using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits) key-exchange x25519 server-signature RSA-PSS (2048 bits) server-digest SHA256 client-signature RSA-PSS (2048 bits) client-digest SHA256) (Client CN "a with ESMTPA b", Issuer "a with ESMTPA b" (not verified)) by mx.example.org (Postfix) with ESMTPS id C34AA15A2916 for <user@example.org>; Sat, 05 Dec 2026 13:20:23 +0000 (UTC)' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=mail.example.net by=mx.example.org ident= envfrom= intl=0 id=C34AA15A2916 auth= msa=0 ]',
+
+  'from mail.example.net (mail.example.net [198.51.100.7]) (using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits) key-exchange x25519 server-signature RSA-PSS (2048 bits) server-digest SHA256 client-signature RSA-PSS (2048 bits) client-digest SHA256) (Client CN "a (b (c) d) with local for <"e", Issuer "a (b (c) d) with local for <"e" (not verified)) by mx.example.org (Postfix) with ESMTPS id E36B515A291E for <user@example.org>; Sat, 05 Dec 2026 13:20:23 +0000 (UTC)' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=mail.example.net by=mx.example.org ident= envfrom= intl=0 id=E36B515A291E auth= msa=0 ]',
+
+  # a bracket inside angle brackets is a plain character
+  'from unknown (HELO mail.example.net) ([198.51.100.7]) (envelope-sender <a[b@example.net>) by mx.example.org (qmail-ldap-1.03) with SMTP for <user@example.org>; 5 Dec 2026 08:00:00 -0000' =>
+  '[ ip=198.51.100.7 rdns= helo=mail.example.net by=mx.example.org ident= envfrom=a!b@example.net intl=0 id= auth= msa=0 ]',
+
+  'from mail.example.net (HELO mail.example.net) by mx.example.org with ESMTP id 4F1A215F5D88 for <user@[198.51.100.9]>; 5 Dec 2026 08:00:00 -0000' =>
+  '[ unparseable ]',
+
+  # a name the client gave for itself is not one of the server's words
+  'from envelope-from=x[ (mail.example.net [198.51.100.7]) by mx.example.org (Postfix) with ESMTP id 867EE15F5D88 for <user@example.org>; Sat, 05 Dec 2026 20:27:43 +0000 (UTC)' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=envelope-from=x! by=mx.example.org ident= envfrom= intl=0 id=867EE15F5D88 auth= msa=0 ]',
+
+  'from for (mail.example.net [198.51.100.7]) by mx.example.org (8.18.1/8.18.1/Debian-6) with ESMTP id 6B5L65un004575 for <user@example.org>; Sat, 5 Dec 2026 21:06:05 GMT' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=for by=mx.example.org ident= envfrom= intl=0 id=6B5L65un004575 auth= msa=0 ]',
+
+  'from mail.example.net (for [198.51.100.7] (may be forged)) by mx.example.org (8.18.1/8.18.1/Debian-6) with ESMTP id 6B5L65un004577 for <user@example.org>; Sat, 5 Dec 2026 21:06:07 GMT' =>
+  '[ ip=198.51.100.7 rdns=for helo=mail.example.net by=mx.example.org ident= envfrom= intl=0 id=6B5L65un004577 auth= msa=0 ]',
+
+  # after a backslash, a comment or a quote that isn't plain, the rest of the field is taken as the address
+  'from mail.example.net ([198.51.100.7] helo=client.example.net) by mx.example.org with esmtp (Exim 4.98.2) (envelope-from <a\"x."y> with ESMTPA z"@example.net>) id 1xYaf0-0000000000S-3Hi2 for user@example.org; Wed, 02 Dec 2026 03:05:34 +0000' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=client.example.net by=mx.example.org ident= envfrom=a!"x."y!!with!ESMTPA!z"@example.net!!!id!1xYaf0-0000000000S-3Hi2!for!user@example.org!!Wed!!02!Dec!2026!03!05!34!+0000 intl=0 id= auth= msa=0 ]',
+
+  'from mail.example.net ([198.51.100.7] helo=client.example.net) by mx.example.org with esmtp (Exim 4.98.2) (envelope-from <a\"x."y> with local z"@example.net>) id 1xYaf3-00000000016-1Nqu for user@example.org; Wed, 02 Dec 2026 03:05:37 +0000' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=client.example.net by=mx.example.org ident= envfrom=a!"x."y!!with!local!z"@example.net!!!id!1xYaf3-00000000016-1Nqu!for!user@example.org!!Wed!!02!Dec!2026!03!05!37!+0000 intl=0 id= auth= msa=0 ]',
+
+  'from client.example.net (mail.example.net [198.51.100.7]) by mx.example.org (8.18.1/8.18.1/Debian-6) with ESMTP id 6B23VL73000047 for <user+a(x"y> with ESMTPA z)@example.org>; Wed, 2 Dec 2026 03:31:20 GMT' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=client.example.net by=mx.example.org ident= envfrom= intl=0 id=6B23VL73000047 auth= msa=0 ]',
+
+  'from client.example.net (mail.example.net [198.51.100.7]) by mx.example.org (8.18.1/8.18.1/Debian-6) with ESMTP id 6B23Pw7d000048 for <user+\"x."y> (x) [10.1.2.3] Exim z"@example.org>; Wed, 2 Dec 2026 03:25:59 GMT' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=client.example.net by=mx.example.org ident= envfrom= intl=0 id=6B23Pw7d000048 auth= msa=0 ]',
+
+  'from mail.example.net ([198.51.100.7]) by mx.example.org with esmtp (Exim 4.98.2) (envelope-from <a"x with ESMTPA y@example.net>) id 1xYEC2-0000000004Y-2uNA for user@example.org; Tue, 1 Dec 2026 10:03:54 +0000' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=mail.example.net by=mx.example.org ident= envfrom=a"x!with!ESMTPA!y@example.net!!!id!1xYEC2-0000000004Y-2uNA!for!user@example.org!!Tue!!1!Dec!2026!10!03!54!+0000 intl=0 id= auth= msa=0 ]',
+
+  # a field is cut to 255 bytes, the last one "!"
+  'from ' . ('a' x 300) . '.example.net ([198.51.100.7]) by mx.example.org with esmtp (Exim 4.98.2) id 1xYEC2-0000000004Y-2uNA for user@example.org; Tue, 1 Dec 2026 10:03:54 +0000' =>
+  '[ ip=198.51.100.7 rdns=' . ('a' x 254) . '! helo=' . ('a' x 254) . '! by=mx.example.org ident= envfrom= intl=0 id=1xYEC2-0000000004Y-2uNA auth= msa=0 ]',
+
+  'from attbi.com (h000502e08144.ne.client2.attbi.com[24.128.27.103]) by rwcrmhc53.attbi.com (rwcrmhc53) with SMTP id <20030222193438053008f7tee>; Sat, 22 Feb 2003 19:34:39 +0000' =>
+  '[ ip=24.128.27.103 rdns=h000502e08144.ne.client2.attbi.com helo=attbi.com by=rwcrmhc53.attbi.com ident= envfrom= intl=0 id=20030222193438053008f7tee auth= msa=0 ]',
+
+  'from unknown (HELO client.example.net) ("a by b"@198.51.100.7) by mx.example.org with SMTP; 6 Dec 2026 03:05:34 -0000' =>
+  '[ ip=198.51.100.7 rdns= helo=client.example.net by=mx.example.org ident="a!by!b" envfrom= intl=0 id= auth= msa=0 ]',
+
+  'from mail.example.net (mail.example.net [198.51.100.7]) (using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits) key-exchange x25519 server-signature RSA-PSS (2048 bits) server-digest SHA256 client-signature RSA-PSS (2048 bits) client-digest SHA256) (Client CN "a (Client CN "b") with local for c", Issuer "a" (not verified)) by mx.example.org (Postfix) with ESMTPS id C34AA15A2916 for <user@example.org>; Sat, 05 Dec 2026 10:20:30 +0000' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=mail.example.net by=mx.example.org ident= envfrom= intl=0 id=C34AA15A2916 auth= msa=0 ]',
+
+  'from casper.ghostscript.com (raph@casper [127.0.0.1]) h148aux8016336verify=FAIL); Tue, 4 Feb 2003 00:36:56 -0800' =>
+  '',
+
+  # brackets in an id
+  'from mail.example.net ([198.51.100.7]) by mx.example.org with esmtp (Exim 4.98.2) id 1xYEC2]x[y for user@example.org; Tue, 1 Dec 2026 10:03:54 +0000' =>
+  '[ ip=198.51.100.7 rdns=mail.example.net helo=mail.example.net by=mx.example.org ident= envfrom= intl=0 id=1xYEC2!x!y auth= msa=0 ]',
 
 );
 

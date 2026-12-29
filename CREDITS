@@ -1,4 +1,4 @@
-Copyright (C) 2025 The Apache Software Foundation
+Copyright (C) 2026 The Apache Software Foundation
 
 Project Management Committee (PMC):
 
@@ -279,6 +279,8 @@ Patch submitters:
 
   - Rob McMillin, <rlm(at)pricegrabber.com> <rfm(at)scareduck.com>:
     rule fixes.
+
+  - Travis Mikalson, <tog(at)tog.net>: TxRep relay bug fix.
 
   - Michael Moncur, <mgm(at)starlingtech.com>: many rules; SQL fix.
 

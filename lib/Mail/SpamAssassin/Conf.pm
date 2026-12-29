@@ -310,11 +310,10 @@ Matching is case-insensitive.
 Multiple addresses per line, separated by spaces, is OK.  Multiple
 C<welcomelist_from> lines are also OK.
 
-The headers checked for welcomelist addresses are as follows: if C<Resent-From>
-is set, use that; otherwise check all addresses taken from the following
-set of headers:
+The addresses checked are all those in the following headers:
 
 	Envelope-Sender
+	Resent-From (the most recent one)
 	Resent-Sender
 	X-Envelope-From
 	From
@@ -580,10 +579,12 @@ as C<welcomelist_from>.
 There are three levels of To-welcomelisting, C<welcomelist_to>, C<more_spam_to>
 and C<all_spam_to>.  Users in the first level may still get some spammish
 mails blocked, but users in C<all_spam_to> should never get mail blocked.
+The levels are the rules USER_IN_WELCOMELIST_TO, USER_IN_MORE_SPAM_TO and
+USER_IN_ALL_SPAM_TO.  Their scores can be changed like those of any other
+rule.
 
-The headers checked for welcomelist addresses are as follows: if C<Resent-To> or
-C<Resent-Cc> are set, use those; otherwise check all addresses taken from the
-following set of headers:
+The addresses checked are those in the C<for> clause of the three most
+recent Received headers, and all those in the following headers:
 
         To
         Cc
@@ -591,6 +592,8 @@ following set of headers:
         Delivered-To
         Envelope-Recipients
         Apparently-Resent-To
+        Resent-To (the most recent one)
+        Resent-Cc (the most recent one)
         X-Envelope-To
         Envelope-To
         X-Delivered-To
@@ -855,9 +858,10 @@ e.g.
         return $MISSING_REQUIRED_VALUE;
       }
       my $listname = $1;  # corresponds to arg in check_uri_host_in_wblist()
+      my @addrs = split(/\s+/, $2);
       # note: must not factor out dereferencing, as otherwise
       # subhashes would spring up in a copy and be lost
-      $conf->{parser}->add_to_addrlist ($listname, split(/\s+/, $2));
+      $conf->{parser}->add_to_addrlist ($conf->addrlist_key($listname), @addrs);
     }
   });
 
@@ -1117,6 +1121,8 @@ determine that SpamAssassin is running.
       if (($type eq "spam") || ($type eq "all")) {
         $self->{headers_spam} =
           [ grep { lc($_->[0]) ne $name } @{$self->{headers_spam}} ];
+        # keep a later report_safe 0 from adding it back
+        $self->{report_header_removed} = 1  if $name eq "report";
       }
     }
   });
@@ -1172,8 +1178,8 @@ original message.
 If this option is set to 0, incoming spam is only modified by adding
 some C<X-Spam-> headers and no changes will be made to the body.  In
 addition, a header named B<X-Spam-Report> will be added to spam.  You
-can use the B<remove_header> option to remove that header after setting
-B<report_safe> to 0.
+can use the B<remove_header> option, before or after B<report_safe>, to
+remove that header.
 
 See B<report_safe_copy_headers> if you want to copy headers from
 the original mail into tagged messages.
@@ -1194,7 +1200,7 @@ the original mail into tagged messages.
       }
 
       $self->{report_safe} = int($value);
-      if (! $self->{report_safe} &&
+      if (! $self->{report_safe} && ! $self->{report_header_removed} &&
           ! (grep { lc($_->[0]) eq "report" } @{$self->{headers_spam}}) ) {
         push(@{$self->{headers_spam}}, ["Report", "_REPORT_"]);
       }
@@ -1554,8 +1560,8 @@ in X-Originating-IP.
 These IP addresses are virtually appended into the Received: chain, so they
 are used in RBL checks where appropriate.
 
-Currently the IP addresses are not added into X-Spam-Relays-* header fields,
-but they may be in the future.
+They are also added to the X-Spam-Relays-* header fields, after the relays
+from the Received header fields.
 
 A default list may be supplied via sa-update, use
 C<clear_originating_ip_headers> to clear and override the settings if
@@ -2934,11 +2940,16 @@ existing system rule from a C<user_prefs> file with C<spamd>.
 
 =item redirector_pattern	/pattern/modifiers
 
-A regex pattern that matches both the redirector site portion, and
-the target site portion of a URI.
+A regex pattern that extracts the target URI from a redirector URI that
+carries it in its text.  The target is added to the message's URIs, so URI
+rules and URIBL lookups see it as well as the redirector.  The Redirectors
+plugin, which follows HTTP redirects, is separate from this setting.
 
-Note: The target URI portion must be surrounded in parentheses and
-      no other part of the pattern may create a backreference.
+The pattern matches the whole redirector URI, including the target.  The
+target is the text matched by the first capturing group; use C<(?:...)>
+for any grouping before it.  A match counts only if the target contains a
+dot.  Each URI is checked against the redirector_pattern entries in turn,
+and the first match is used.
 
 Example: http://chkpt.zdnet.com/chkpt/whatever/spammer.domain/yo/dude
 
@@ -3830,6 +3841,10 @@ skip them completely. Disabled with 0.
 
 Like body_part_scan_size, for "rawbody" type rules.
 
+It is also the most that is kept of a text part that a handler returns, such
+as an HTML file from an archive.  A message with a part that was cut gets the
+C<HANDLER_TEXT_LIMIT_EXCEEDED> rule.
+
 =cut
 
   push (@cmds, {
@@ -4427,6 +4442,11 @@ value may be null.
 
 =back
 
+_TABLE_ is replaced by the table name in the query text.  _USERNAME_,
+_MAILBOX_ and _DOMAIN_ are passed to the database as bound parameters.
+With PostgreSQL through ODBC, the CONCAT example below works with
+C<UseServerSidePrepare=0> in the DSN.
+
 The query must be one continuous line in order to parse correctly.
 
 A setting in a later row overrides the same setting in an earlier row, so the
@@ -4645,7 +4665,8 @@ Maximum handler chain depth (guards against deeply nested archives).
 
 =item handler_max_parts n               (default: 1000)
 
-Maximum total synthetic parts produced per message.
+Maximum total synthetic parts produced per message.  Parts beyond that number
+are left out.  The message then gets the C<HANDLER_PART_LIMIT_EXCEEDED> rule.
 
 =item handler_max_bytes n               (default: 50000000)
 
@@ -4654,8 +4675,15 @@ Total extracted-bytes budget across the handler chain for one message.
 =item handler_time_limit n              (default: 10)
 
 Per-invocation timeout, in seconds, for a single handler running on a single
-part.  The whole-pass budget is the existing scan-wide time limit, not a
-separate setting.
+part.  A message with a part that reaches it gets the C<HANDLER_TIME_EXCEEDED>
+rule.
+
+=item handler_max_time n                (default: 30)
+
+Total time, in seconds, for all the handler calls of one message.  The text
+parts of the message are handled first.  Once the time is used up the remaining
+parts are not handled.  The message then gets the C<HANDLER_TIME_EXCEEDED>
+rule.
 
 =cut
 
@@ -4683,6 +4711,13 @@ separate setting.
   push (@cmds, {
     setting => 'handler_time_limit',
     default => 10,
+    is_admin => 1,
+    type => $CONF_TYPE_NUMERIC,
+  });
+
+  push (@cmds, {
+    setting => 'handler_max_time',
+    default => 30,
     is_admin => 1,
     type => $CONF_TYPE_NUMERIC,
   });
@@ -4998,8 +5033,9 @@ For example:
 	loadplugin MyPlugin plugintest.pm
 
 	if plugin (MyPlugin)
-	  header MY_PLUGIN_FOO	eval:check_for_foo()
-	  score  MY_PLUGIN_FOO	0.1
+	  header   MY_PLUGIN_FOO	eval:check_for_foo()
+	  describe MY_PLUGIN_FOO	Message contains foo
+	  score    MY_PLUGIN_FOO	0.1
 	endif
 
 =item ifplugin PluginModuleName
@@ -5340,6 +5376,7 @@ sub new {
   $self->{user_defined_rules} = { };
   $self->{headers_spam} = [ ];
   $self->{headers_ham} = [ ];
+  $self->{report_header_removed} = 0;
 
   $self->{bayes_ignore_header} = { };
   $self->{bayes_ignore_from} = { };
@@ -5502,13 +5539,13 @@ sub trim_rules {
     push(@all_rules, $self->get_rule_keys($rule_type));
   }
 
-  my @rules_to_keep = grep(/$rec/o, @all_rules);
+  my @rules_to_keep = grep(/$rec/, @all_rules);
 
   if (@rules_to_keep == 0) {
     die "config: trim_rules: all rules excluded, nothing to test\n";
   }
 
-  my @meta_tests    = grep(/$rec/o, $self->get_rule_keys('meta_tests'));
+  my @meta_tests    = grep(/$rec/, $self->get_rule_keys('meta_tests'));
   foreach my $meta (@meta_tests) {
     push(@rules_to_keep, $self->add_meta_depends($meta))
   }
@@ -5747,6 +5784,16 @@ sub register_eval_rule {
 
 ###########################################################################
 
+# conf key of a list named in enlist_addrlist or check_*_in_list: an
+# address-list setting keeps its name, any other list is prefixed ENL_
+sub addrlist_key {
+  my ($self, $listname) = @_;
+  my $cmd = $self->{parser}->{command_luts}->{$listname};
+  return $listname if $cmd && $cmd->{setting} eq $listname &&
+                      $cmd->{type} == $CONF_TYPE_ADDRLIST;
+  return "ENL_$listname";
+}
+
 sub clone {
   my ($self, $source, $dest) = @_;
 
@@ -5758,6 +5805,9 @@ sub clone {
   }
 
   my %done;
+
+  # drop lists added to $dest after $source was copied (a user's own)
+  delete @{$dest}{grep { /^ENL_/ && !exists $source->{$_} } keys %{$dest}};
 
   # keys that should not be copied in ->clone().
   # bug 4179: include want_rebuild_for_type, so that if a user rule
@@ -5785,7 +5835,7 @@ sub clone {
   }
 
   # two-level hashes
-  foreach my $key (qw(uri_host_lists askdns)) {
+  foreach my $key (qw(uri_host_lists askdns uri_detail)) {
     my $v = $source->{$key};
     my $dest_key_ref = $dest->{$key} = {};  # must start from scratch!
     while(my($k2,$v2) = each %{$v}) {

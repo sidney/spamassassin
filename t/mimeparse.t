@@ -7,7 +7,7 @@ sa_t_init("mimeparse");
 
 use strict;
 
-use Test::More tests => 33;
+use Test::More tests => 39;
 use Mail::SpamAssassin;
 use Digest::SHA qw(sha1_hex);
 
@@ -161,3 +161,54 @@ $mail = $sa->parse(\@msg);
 $subject = $mail->get_header("Subject");
 $mail->finish();
 ok($subject eq "a b mem_brain =?  invalid ?=\n");
+
+# an attached message with an mbx separator line, also with an impossible date
+foreach my $date ('28-Feb-2026', '31-Feb-2026') {
+  $mail = $sa->parse("Content-Type: message/rfc822\n\n" .
+    "$date 10:00:00 +0000,200;000000000001-00000001\n" .
+    "Subject: inner\n\ntext\n");
+  is(join(",", $mail->content_summary()), "message/rfc822,text/plain");
+  $mail->finish();
+}
+
+# an inline text/html part whose name has a mapped
+# extension (e.g. foo.pdf) must keep its declared type, not be remapped
+# to the extension's type.
+{
+  my $node = bless {
+    'type' => 'text/html',
+    'name' => 'foo.pdf',
+  }, 'Mail::SpamAssassin::Message::Node';
+  ok($node->effective_type() eq 'text/html');
+}
+
+# An attachment is not displayed inline, so the mapped extension wins
+# over the declared text type.
+{
+  my $node = bless {
+    'type' => 'text/plain',
+    'name' => 'foo.pdf',
+    'disposition' => 'attachment',
+  }, 'Mail::SpamAssassin::Message::Node';
+  ok($node->effective_type() eq 'application/pdf');
+}
+
+# Mirror of the attachment case: an inline text/plain part keeps its
+# declared type regardless of the name's extension.
+{
+  my $node = bless {
+    'type' => 'text/plain',
+    'name' => 'foo.pdf',
+  }, 'Mail::SpamAssassin::Message::Node';
+  ok($node->effective_type() eq 'text/plain');
+}
+
+# A non-text declared type is never displayed inline, so even without an
+# attachment disposition the mapped extension wins.
+{
+  my $node = bless {
+    'type' => 'application/octet-stream',
+    'name' => 'foo.pdf',
+  }, 'Mail::SpamAssassin::Message::Node';
+  ok($node->effective_type() eq 'application/pdf');
+}

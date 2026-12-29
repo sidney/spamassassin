@@ -428,6 +428,10 @@ sub check {
       $self->{is_spam} = $self->is_spam();
     }
   }
+
+  # a check that ended early may have left the databases locked (bug 7363)
+  $self->{main}->call_plugins("learner_close", { quiet => 1 })
+    unless $self->{main}->{learn_caller_will_untie};
 }
 
 sub check_timed {
@@ -673,6 +677,7 @@ sub learn_timed {
 
   # reset learner options to their original values
   $self->{main}->init_learner($orig_learner);
+  delete $self->{main}->{learning};  # init_learner has set it again
 
   if (defined $eval_stat) {
     dbg("learn: auto-learning failed: $eval_stat");
@@ -1490,17 +1495,22 @@ sub rewrite_no_report_safe {
       }
 
       # Deal with header rewriting
+      my $next = 0;
       foreach (@pristine_headers) {
+        $next++;
         # if we're not going to do a rewrite, skip this header!
         next if (!/^(From|Subject|To):/i);
 	my $hdr = ucfirst(lc($1));
 	next if (!defined $self->{conf}->{rewrite_header}->{$hdr});
 
 	# pop the original version onto the end of the header array
-        if ($created_subject) {
+        if ($created_subject && $hdr eq 'Subject') {
           push(@pristine_headers, "X-Spam-Prev-Subject: (nonexistent)\n");
         } else {
-          push(@pristine_headers, "X-Spam-Prev-$_");
+          # with its continuation lines
+          my $end = $next;
+          $end++ while $end < @pristine_headers && $pristine_headers[$end] =~ /^[ \t]/;
+          push(@pristine_headers, join('', "X-Spam-Prev-$_", @pristine_headers[$next .. $end-1]));
         }
 
 	# Figure out the rewrite piece
@@ -1526,7 +1536,7 @@ sub rewrite_no_report_safe {
       # supposed to mark it up.
       my $created_subject = 0;
       my $subject = $self->{msg}->get_pristine_header('Subject');
-      if (!defined($subject)
+      if (!defined($subject) && defined $self->{subjprefix}
             && exists $self->{conf}->{rewrite_header}->{'Subject'})
       {
         push(@pristine_headers, "Subject: \n");
@@ -2444,7 +2454,10 @@ sub _get {
       # Note: parse_header_addresses always called with raw undecoded value
       # Skip invalid addresses here
       my @addrs = parse_header_addresses($line);
-      push @{$self->{address_details}->{$request_lc}}, @addrs; # Bug 8342: save for later
+      # Bug 8342: save one invalid address for the check_invalid_* rules
+      my ($invalid) = grep { $_->{invalid} } @addrs;
+      push @{$self->{address_details}->{$request_lc}}, $invalid
+        if $invalid && !$self->{address_details}->{$request_lc};
       if (@addrs) {
         if ($getaddr) {
           foreach my $addr (@addrs) {
@@ -2636,7 +2649,7 @@ sub _tbirdurire {
 
   # knownscheme regexp looks for either a https?: or ftp: scheme, or www\d*\. or ftp\. prefix, i.e., likely to start a URL
   # schemeless regexp looks for a valid TLD at the end of what may be a FQDN, followed by optional ., optional :portnum, optional /rest_of_uri
-  my $urischemeless = qr/([a-z\d][a-z\d._-]{0,251}\.${tldsRE})\.?(?::\d{1,5})?(?:\/[^$tbirdenddelim]{1,2048})?/i;
+  my $urischemeless = qr/([a-z\d][a-z\d._-]{0,251}\.${tldsRE})\.?(?::\d{1,5})?(?:\/[^$tbirdenddelim]{0,2048})?/i;
   my $uriknownscheme = qr/(?:(?:https?|ftp):\/\/|(?:www\d{0,2}|ftp)\.)[^$tbirdenddelim]{1,2048}+/i;
   my $urimailscheme = qr/(?:mailto:[^$tbirdenddelimemail]{1,2048}+|[^$tbirdenddelimplusat]{1,251}+\@[^$tbirdenddelimemail]{1,251}+)/i;
 
@@ -2785,7 +2798,7 @@ sub _process_text_uri_list {
     local $_ = untaint_var($text);
 
     local($1,$2,$3);
-    while (/$tbirdurire/igo) {
+    while (/$tbirdurire/ig) {
       my $rawuri = $1||$2||$3;
       my $schost = $4;
       my $rawtype = defined $1 ? 'scheme' : defined $2 ? 'mail' : 'schemeless';
@@ -2926,14 +2939,22 @@ sub add_uri_detail_list {
   $types = {'parsed' => 1} unless defined $types;
   $source ||= 'parsed';
 
+  # cut URIs from handlers and plugins as HTML.pm cuts its own
+  if (length($uri) > MAX_URI_LENGTH) {
+    $self->{'uri_truncated'} = 1;
+    $uri = substr($uri, 0, MAX_URI_LENGTH);
+  }
+
   my (%domains, %hosts, %cleaned);
   my $udl = $self->{uri_detail_list};
+  my $part = $uri;
 
-  # bound the number of distinct URIs per message (text + all HTML parts)
+  # bound the number and total length of URIs per message (text + all HTML parts)
   if (!exists $udl->{$uri}) {
     my $host = $uri =~ m{^[a-z][a-z0-9+.-]*://(?:[^/?#\@]*\@)?([^/?#:]+)}i
                  ? lc $1 : undef;
-    if (++$self->{uri_detail_count} > MAX_URI_COUNT) {
+    if (++$self->{uri_detail_count} > MAX_URI_COUNT ||
+        ($self->{uri_detail_length} || 0) > MAX_URI_TOTAL_LENGTH) {
       # Over the cap, still take the first URI of a host not seen yet (at
       # most MAX_URI_COUNT/4 more), so that the one link that matters cannot
       # be hidden behind MAX_URI_COUNT links to a single harmless host.
@@ -2946,6 +2967,11 @@ sub add_uri_detail_list {
         $self->{msg}->{'uri_count_truncated'} = 1;
         return 0;
       }
+      # The host and the 200 characters after it are enough here.  Many
+      # cleaned forms of long URIs would pass the limit.
+      $part =~ s{^([^:]*:)[/\\]*(?:[^/\\?#]*\@)?}{$1//};
+      $self->{'uri_truncated'} = 1
+        if $part =~ s{^([^:]*://(?:(?!%(?:2f|3[af]|5c|23))[^/\\?#:])*.{200}).+}{$1}is;
     }
     $self->{uri_hosts_seen}{$host} = 1  if defined $host;
   }
@@ -2954,9 +2980,16 @@ sub add_uri_detail_list {
 
   my @uris;
   if ($types->{nocanon}) {
-    push @uris, $uri;
+    push @uris, $part;
   } else {
-    @uris = uri_list_canonicalize($self->{conf}->{redirector_patterns}, [$uri], $self->{main}->{registryboundaries});
+    my $nesting_cut;
+    @uris = uri_list_canonicalize($self->{conf}->{redirector_patterns}, [$part],
+              $self->{main}->{registryboundaries}, \$nesting_cut);
+    if ($nesting_cut) {
+      # flags as for MAX_URI_COUNT, the message one for check_msg_parse_flags
+      $self->{'uri_truncated'} = 1;
+      $self->{msg}->{'uri_nesting_truncated'} = 1;
+    }
   }
   foreach my $cleanuri (@uris) {
     # Make sure all the URIs are nice and short
@@ -2964,6 +2997,9 @@ sub add_uri_detail_list {
       $self->{'uri_truncated'} = 1;
       $cleanuri = substr($cleanuri, 0, MAX_URI_LENGTH);
     }
+    # the uri rules run on each cleaned form; an inline image is not a link
+    $self->{uri_detail_length} += length($cleanuri)
+      if !exists $udl->{$uri} && $cleanuri !~ /^data:/i;
     dbg("uri: cleaned uri: $cleanuri");
     $cleaned{$cleanuri} = 1;
     my ($domain, $host) = $self->{main}->{registryboundaries}->uri_to_domain($cleanuri);
@@ -3000,6 +3036,11 @@ sub add_uri_detail_list {
   # Bail out if no domains/hosts found?
   return if $valid_domain && !%domains;
 
+  # Keep a new URI for a later PerMsgStatus of the message, see
+  # Message::apply_handlers
+  push @{$self->{msg}->{handler_uris}}, [$uri, $types, $source, $valid_domain]
+    if $self->{handlers_running} && !exists $udl->{$uri};
+
   # Merge cleaned
   if (!$types->{noclean}) {
     if ($udl->{$uri}->{cleaned}) {
@@ -3012,8 +3053,11 @@ sub add_uri_detail_list {
   $udl->{$uri}->{domains}->{$_} = 1 foreach keys %domains;
   $udl->{$uri}->{hosts}->{$_} = $hosts{$_} foreach keys %hosts;
 
-  # Types
+  # Types. A URI that is also there as a link is not "unlinked".
+  my $linked = !$types->{unlinked} ||
+    ($udl->{$uri}->{types} && !$udl->{$uri}->{types}->{unlinked});
   $udl->{$uri}->{types}->{$_} = 1 foreach keys %$types;
+  delete $udl->{$uri}->{types}->{unlinked} if $linked;
 
   # Invalidate uri_list cache
   delete $self->{uri_list};
@@ -3532,10 +3576,8 @@ sub get_envelope_from {
   if (defined($envf = ($self->get("X-Envelope-From:first:addr"))[0])) {
     # heuristic: this could have been relayed via a list which then used
     # a *new* Envelope-from.  check
-    if ($self->get("ALL") =~ /^Received:.*?^X-Envelope-From:/smi) {
+    if ($self->get("ALL") =~ /^(Received|X-Envelope-From):/mi && lc($1) eq 'received') {
       dbg("message: X-Envelope-From header found after 1 or more Received lines, cannot trust envelope-from");
-      $self->{envelopefrom} = undef;
-      return;
     } else {
       dbg("message: using X-Envelope-From header as EnvelopeFrom: '$envf'");
       $self->{envelopefrom} = $envf;
@@ -3547,7 +3589,7 @@ sub get_envelope_from {
   if (defined($envf = ($self->get("Envelope-Sender:first:addr"))[0])) {
     # heuristic: this could have been relayed via a list which then used
     # a *new* Envelope-from.  check
-    if ($self->get("ALL") =~ /^Received:.*?^Envelope-Sender:/smi) {
+    if ($self->get("ALL") =~ /^(Received|Envelope-Sender):/mi && lc($1) eq 'received') {
       dbg("message: Envelope-Sender header found after 1 or more Received lines, cannot trust envelope-from");
     } else {
       dbg("message: using Envelope-Sender header as EnvelopeFrom: '$envf'");
@@ -3566,7 +3608,7 @@ sub get_envelope_from {
   if (defined($envf = ($self->get("Return-Path:first:addr"))[0])) {
     # heuristic: this could have been relayed via a list which then used
     # a *new* Envelope-from.  check
-    if ($self->get("ALL") =~ /^Received:.*?^Return-Path:/smi) {
+    if ($self->get("ALL") =~ /^(Received|Return-Path):/mi && lc($1) eq 'received') {
       dbg("message: Return-Path header found after 1 or more Received lines, cannot trust envelope-from");
     } else {
       dbg("message: using Return-Path header as EnvelopeFrom: '$envf'");
@@ -3801,7 +3843,7 @@ sub all_to_addrs {
   my @rcvdaddrs;
   foreach my $line (@rcvd) {
     next unless defined $line;
-    if ($line =~ / for <?(\S+\@(\S+?))>?;/) {
+    if ($line =~ / for <?(\S+\@([^\s\@;>]++))>?;/) {
       if (is_fqdn_valid(idn_to_ascii($2), 1)) {
         push @rcvdaddrs, $1;
       }

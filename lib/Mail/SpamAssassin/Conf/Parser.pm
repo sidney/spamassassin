@@ -618,7 +618,8 @@ sub cond_clause_plugin_loaded {
 
 sub cond_clause_can {
   my ($self, $method) = @_;
-  if ($self->{currentfile} =~ q!\buser_prefs$! ) {
+  # user preferences (from a file, SQL or LDAP), or any file named user_prefs
+  if ($self->{scoresonly} || $self->{currentfile} =~ q!\buser_prefs$! ) {
     warn "config: 'if can $method' not available in user_prefs";
     return 0
   }
@@ -1030,23 +1031,18 @@ sub finish_parsing {
 sub expand_ruleglob {
   my ($self, $ruleglob, $rulename) = @_;
   my $expanded;
-  if (exists $self->{ruleglob_cache}{$ruleglob}) {
-    $expanded = $self->{ruleglob_cache}{$ruleglob};
+  my $reglob = $ruleglob;
+  $reglob =~ s/\?/./g;
+  $reglob =~ s/\*/.*?/g;
+  # Glob rules, but do not match ourselves..
+  my @rules = grep {/^${reglob}$/ && $_ ne $rulename} keys %{$self->{conf}->{scores}};
+  if (@rules) {
+    $expanded = join('+', sort @rules);
   } else {
-    my $reglob = $ruleglob;
-    $reglob =~ s/\?/./g;
-    $reglob =~ s/\*/.*?/g;
-    # Glob rules, but do not match ourselves..
-    my @rules = grep {/^${reglob}$/ && $_ ne $rulename} keys %{$self->{conf}->{scores}};
-    if (@rules) {
-      $expanded = join('+', sort @rules);
-    } else {
-      $expanded = '0';
-    }
+    $expanded = '0';
   }
   my $logstr = $expanded eq '0' ? 'no matches' : $expanded;
   dbg("rules: meta $rulename rules_matching($ruleglob) expanded: $logstr");
-  $self->{ruleglob_cache}{$ruleglob} = $expanded;
   return " ($expanded) ";
 }
 

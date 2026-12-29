@@ -138,7 +138,8 @@ use Mail::SpamAssassin::Plugin;
 use NetAddr::IP 4.000;
 use Mail::SpamAssassin::Util qw(compile_regexp);
 use Mail::SpamAssassin::URI;
-use Mail::SpamAssassin::Constants qw(:ip);
+use Mail::SpamAssassin::HTML;
+use Mail::SpamAssassin::Constants qw(:ip :sa);
 use Mail::SpamAssassin::Timeout;
 use Time::HiRes ();
 use Scalar::Util qw(refaddr);
@@ -219,7 +220,7 @@ sub _quit_selenium_ua {
     (my $e = $err) =~ s/\s+/ /g;
     $e =~ s/ \z//;
     info("spamd child processing timeout reached while quitting the "
-         . "Selenium session; absorbed so the child carries on, and the "
+         . "Selenium session; absorbed so the request can finish. The "
          . "session is left for the Selenium server's own session timeout "
          . "to reclaim ($e)");
   } elsif (defined $err && $err ne '') {
@@ -613,9 +614,13 @@ is set. Until then they are skipped (there is no fallback to LWP, since
 these hosts wouldn't yield useful results via LWP), and C<redir_url()>
 still fires for them so detection rules continue to work.
 
-Due to how Selenium works, C<redir_url_code()> and C<redir_url_404> subs
-will not fire for hosts handled by Selenium; Selenium reports only
-"redirected" (301) or "not a redirect" (200), not real HTTP status codes.
+Due to how Selenium works, it reports only "redirected" or "not a
+redirect", not real HTTP status codes. A redirect is followed but records
+no code (the cache holds its destination URL, not a code, so the code
+could not be reproduced on a cache hit); only a terminal non-redirect is
+recorded, as 200. So for hosts handled by Selenium C<redir_url_code('200')>
+fires, while C<redir_url_code('301')>, C<redir_url_404>, and
+C<redir_url_code()> for any other status do not.
 
 =back
 
@@ -819,10 +824,8 @@ Example:
     if ($value eq '') {
       return $Mail::SpamAssassin::Conf::MISSING_REQUIRED_VALUE;
     }
-    my @values = split(/\s+/, $value);
-    my $domain = shift(@values);
-    my $ua = join('', @values);
-    $self->{url_redirector_custom_ua}->{lc $domain} = $ua;
+    my ($domain, $ua) = split(/\s+/, $value, 2);
+    $self->{url_redirector_custom_ua}->{lc $domain} = $ua // '';
   };
   push (@cmds, {
     setting => 'url_redirector_custom_user_agent',
@@ -1750,7 +1753,7 @@ sub _embedded_uri_candidate {
   # a redirect target.
   return unless $value =~ m{^https?:}i
              || $value =~ m{^//[^/?#\s]+\.[^/?#\s]+}
-             || $value =~ m{^[^/?#\s]+\.[^/?#\s]+/};
+             || $value =~ m{^[^/?#\s][^/?#\s.]*\.[^/?#\s]++/};
 
   # Strip any scheme-relative leading slashes, then supply a scheme unless the
   # value already carries one.  Test for the scheme's colon, not a bare "http"
@@ -2188,6 +2191,30 @@ sub _selenium_navigate {
   return ($rcode, $newurl);
 }
 
+# Resolve a Location relative to $base, the URL that was requested, the way a
+# browser does. Returns undef if the result is not a URL with a host.
+sub _absolute_location {
+  my ($location, $base) = @_;
+
+  $location = substr($location, 0, MAX_URI_LENGTH);
+  $location =~ tr/\t\r\n//d;
+  $location =~ s/^[\x00-\x20]+//;
+  $location =~ s/[\x00-\x20]+\z//;
+  # a backslash before the query is a slash
+  $location =~ s|^([^?#]+)|$1 =~ tr{\\}{/}r|e;
+  # more than two slashes before the host are the same as two
+  $location =~ s{^(https?:|)/{2,}}{$1//}i;
+  # after "http:" or "https:" comes a host if the base has the other scheme
+  my ($scheme) = $base =~ /^(https?:)/i;
+  $location =~ s{^(?!$scheme)(https?:)/*(?=[^/?#])}{$1//}i;
+
+  return $location if $location =~ m{^[a-z][a-z0-9+.-]*://}i;
+
+  $location = Mail::SpamAssassin::HTML::target_uri($base, $location);
+  return unless $location =~ m{^https?://[^/?#]}i;
+  return $location;
+}
+
 # Perform an HTTP request for $uri (a Mail::SpamAssassin::URI) using $method
 # (LWP) or Selenium.
 # Returns the absolute, normalized Location URL on a usable redirect,
@@ -2247,10 +2274,10 @@ sub _do_http {
       }
       return unless defined $rcode;
       $location = $newurl;
-      $pms->{"redir_url_$rcode"} = 1
-        unless _is_https_upgrade($uri, Mail::SpamAssassin::URI->new($newurl));
-      $self->cache_add($redir_url, $rcode);
       if($rcode !~ /^30[12]/) {
+        $pms->{"redir_url_$rcode"} = 1
+          unless _is_https_upgrade($uri, Mail::SpamAssassin::URI->new($newurl));
+        $self->cache_add($redir_url, $rcode);
         return;
       }
     } else {
@@ -2258,76 +2285,72 @@ sub _do_http {
       my $host = $uri->host;
       my $custom_ua = defined $host ? $conf->{url_redirector_custom_ua}->{$host} : undef;
       $ua->agent(defined $custom_ua ? $custom_ua : $conf->{url_redirector_user_agent});
-      my $response = $ua->$method($redir_url);
+      # LWP's timeout is per read: bound the whole request as the POD says
+      my $response;
+      my $timer = Mail::SpamAssassin::Timeout->new(
+                    { secs => $conf->{url_redirector_timeout} });
+      $timer->run_and_catch(sub { $response = $ua->$method($redir_url) });
+      if ($timer->timed_out()) {
+        dbg("Request for $redir_url timed out after $conf->{url_redirector_timeout} s");
+        return;
+      }
       return if not defined $response;
 
-      my $http_equiv = 0;
       if (!$response->is_redirect) {
         dbg("URL is not a redirect: $redir_url = ".$response->status_line);
         my $rcode = $response->code;
         if ($rcode =~ /^\d{3}$/) {
           if($rcode eq 500) {
-	    my $cw = $response->header('Client-Warning');
-	    if(defined $cw and $cw eq 'Internal response') {
-	      # LWP synthesized this 500 rather than receiving it from the
-	      # server, the reason may be a connection timeout, a DNS failure,
-	      # an oversized header, etc.  Report what it actually said.
-	      dbg("Client error checking $redir_url: ".$response->status_line);
-	    }
+            my $cw = $response->header('Client-Warning');
+            if(defined $cw and $cw eq 'Internal response') {
+              # LWP synthesized this 500 rather than receiving it from the
+              # server, the reason may be a connection timeout, a DNS failure,
+              # an oversized header, etc.  Report what it actually said.
+              dbg("Client error checking $redir_url: ".$response->status_line);
+              $rcode = undef;
+            }
           } elsif($rcode eq 200) {
-	    if((defined $response->content) and ($response->content =~ /http-equiv=["']?refresh["']?.{1,64}?content=["']?(\d+);\s+url=["']?((?:https?:\/\/)?[^"'\\]+(?:\/[^"'\\]{8,256})?)["']?/is)) {
-	      $http_equiv = 1;
-	      my $delay = $1;
-	      $location = $2;
-	      if($delay eq 0) {
-	        $rcode = 301;
-	      } elsif ($delay > 0) {
-	        $rcode = 302;
-	      }
-	      dbg("Found a meta http-equiv redirector, changing http response code from " . $response->code . " to $rcode");
-	    }
-	  } else {
+            if((defined $response->content) and ($response->content =~ /http-equiv=["']?refresh["']?.{1,64}?content=["']?(\d+);\s+url=["']?((?:https?:\/\/)?[^"'\\]+(?:\/[^"'\\]{8,256})?)["']?/is)) {
+              my $delay = $1;
+              $location = $2;
+              dbg("Found a meta http-equiv redirector with delay $delay");
+              $rcode = undef;
+            }
+          }
+          if(defined $rcode and !defined $location) {
             $pms->{"redir_url_$rcode"} = 1;
             $self->cache_add($redir_url, $rcode);
           }
         }
-        if($rcode !~ /^30[12]/) {
-          return;
-        }
       }
-
-      if((exists $response->headers->{location}) or $http_equiv) {
-        $location = $response->headers->{location} if not $http_equiv;
-        if($redir_url ne $location) {
-          if ($conf->{url_redirector_loginfo}) {
-            info("found $redir_url => $location");
-          } else {
-            dbg("found $redir_url => $location");
-          }
-        }
+      else {
+        # the first one, if there are several
+        $location = ($response->header('Location'))[0];
       }
     }
   }
 
   return unless defined $location;
 
+  if($redir_url ne $location) {
+    if ($conf->{url_redirector_loginfo}) {
+      info("found $redir_url => $location");
+    } else {
+      dbg("found $redir_url => $location");
+    }
+  }
+
   $self->cache_add($redir_url, $location);
 
   # Resolve relative Location header to absolute.
-  if ($location !~ m{^[a-z]+://}i) {
-    if($location =~ /^(ftp|mailto|tel):/) {
-      dbg("Unsupported protocol scheme \"$1:\"");
-      return;
-    }
-    my $orig_location = $location;
-    my $base = $redir_url;
-    if (index($location, '/') == 0) {
-      $base =~ s{^([a-z]+://.*?)[/?#].*}{$1};
-    } else {
-      $base =~ s{^([a-z]+://.*/)}{$1};
-    }
-    $location = "$base$location";
-    dbg("looks like a redirection to a relative URI: $redir_url => $location ($orig_location)");
+  my $orig_location = $location;
+  $location = _absolute_location($location, $redir_url);
+  if (!defined $location) {
+    dbg("Unsupported URL in the redirection from $redir_url: $orig_location");
+    return;
+  }
+  if ($location ne $orig_location) {
+    dbg("resolved the redirection from $redir_url: $orig_location => $location");
   }
 
   # Normalize: drop duplicated parameters.
@@ -2426,45 +2449,48 @@ sub _walk_redirects {
       return if ++$pms->{redir_seed_count} > $conf->{max_redir_urls};
     }
 
+    # opened for the first request of the message
+    $self->initialise_url_redirector_cache($conf) if !$pms->{redir_cache_init}++;
     my $location = $self->_do_http($u, $rentry->{method}, $pms);
-    return unless defined $location;
 
-    # Compare both sides as the form that was actually requested -- host
-    # canonicalized, userinfo and fragment excluded: _do_http fetched that
-    # form, and a server may still echo a fragment (or the userinfo) back in
-    # Location. Two URIs that differ only there are the same request. $u fetched
-    # successfully so its http_url is defined; a Location that has none is
-    # simply not the same request.
-    my $loc_uri = Mail::SpamAssassin::URI->new($location);
-    my $loc_http_url = $loc_uri->http_url;
-    if (defined $loc_http_url && $u->http_url eq $loc_http_url) {
-      dbg("URL redirects to itself");
-      $pms->{redir_url_loop} = 1;
-      return;
+    if (defined $location) {
+      # Compare both sides as the form that was actually requested -- host
+      # canonicalized, userinfo and fragment excluded: _do_http fetched that
+      # form, and a server may still echo a fragment (or the userinfo) back in
+      # Location. Two URIs that differ only there are the same request. $u fetched
+      # successfully so its http_url is defined; a Location that has none is
+      # simply not the same request.
+      my $loc_uri = Mail::SpamAssassin::URI->new($location);
+      my $loc_http_url = $loc_uri->http_url;
+      if (defined $loc_http_url && $u->http_url eq $loc_http_url) {
+        dbg("URL redirects to itself");
+        $pms->{redir_url_loop} = 1;
+        return;
+      }
+
+      my $loc_host = $loc_uri->host;
+
+      # A plain http->https upgrade on the same host is not a meaningful redirect
+      # just follow it at the same depth so it doesn't count toward redir_url_valid/chained or trip
+      # redir_url_chained_domain when the https URL re-matches the same
+      # url_redirector entry.
+      if (_is_https_upgrade($u, $loc_uri)
+          && !$been_here->{"schemeupgrade:$host"}++)
+      {
+        dbg("http->https upgrade on same host $host, not counting as a redirect: $uri => $location");
+        return $self->_walk_redirects($loc_uri, $src_info, $pms, $depth, $been_here);
+      }
+
+      if (defined $loc_host && exists $conf->{url_skip_redirect_to}->{$loc_host}) {
+        dbg("Stopping redirect chain: destination domain $loc_host is in url_skip_redirect_to ($location)");
+        return;
+      }
+
+      _add_redirect_uri($pms, $location, $src_info);
+      $pms->{redir_url_valid} = 1;
+
+      return $self->_walk_redirects($loc_uri, $src_info, $pms, $depth + 1, $been_here);
     }
-
-    my $loc_host = $loc_uri->host;
-
-    # A plain http->https upgrade on the same host is not a meaningful redirect
-    # just follow it at the same depth so it doesn't count toward redir_url_valid/chained or trip
-    # redir_url_chained_domain when the https URL re-matches the same
-    # url_redirector entry.
-    if (_is_https_upgrade($u, $loc_uri)
-        && !$been_here->{"schemeupgrade:$host"}++)
-    {
-      dbg("http->https upgrade on same host $host, not counting as a redirect: $uri => $location");
-      return $self->_walk_redirects($loc_uri, $src_info, $pms, $depth, $been_here);
-    }
-
-    if (defined $loc_host && exists $conf->{url_skip_redirect_to}->{$loc_host}) {
-      dbg("Stopping redirect chain: destination domain $loc_host is in url_skip_redirect_to ($location)");
-      return;
-    }
-
-    _add_redirect_uri($pms, $location, $src_info);
-    $pms->{redir_url_valid} = 1;
-
-    return $self->_walk_redirects($loc_uri, $src_info, $pms, $depth + 1, $been_here);
   }
 
   if (my $embedded = _extract_embedded_uri($u, $conf)) {
@@ -2498,8 +2524,6 @@ sub _check_redir {
   my $owner = $conf->{eval_plugins}->{'redir_url'};
   $self = $owner if $owner;
 
-  $self->initialise_url_redirector_cache($conf);
-
   # The UA is built lazily inside _do_http and cached on $pms. No upfront
   # construction here -- a message with only embedded-URI matches and no
   # HTTP-eligible URIs will not create a UA at all.
@@ -2516,7 +2540,8 @@ sub _check_redir {
     $self->_walk_redirects($uri, $info, $pms, 0, {});
   }
 
-  if ($self->{dbh} && $conf->{url_redirector_cache_autoclean}
+  if ($pms->{redir_cache_init} && $self->{dbh}
+      && $conf->{url_redirector_cache_autoclean}
       && rand() < 1/$conf->{url_redirector_cache_autoclean})
   {
     dbg("cleaning stale cache entries");

@@ -48,7 +48,7 @@ use re 'taint';
 
 use Mail::SpamAssassin::Dns;
 use Mail::SpamAssassin::PerMsgStatus;
-use Mail::SpamAssassin::Constants qw(:ip);
+use Mail::SpamAssassin::Constants qw(:ip :sa);
 
 my $IP_ADDRESS = IP_ADDRESS;
 my $IP_PRIVATE = IP_PRIVATE;
@@ -147,6 +147,8 @@ sub parse_received_headers {
     $line =~ s/\n[ \t]+/ /gs;
 
     my $relay = $self->parse_received_line ($line);
+    # (check_msg_parse_flags looks at the message)
+    $msg->{relay_field_truncated} = 1 if $self->{relay_field_truncated};
     if (!defined $relay) {
       dbg("received-header: unparseable: $line");
       $self->{num_relays_unparseable}++;
@@ -154,6 +156,9 @@ sub parse_received_headers {
 
     # undefined or 0 means there's no result, so goto the next header
     unless ($relay) {
+      # unless an envelope address hid the rest of the line: the lines
+      # below can't then be told apart from text an attacker wrote
+      last if $self->{rcvd_addr_uncertain};
       $self->{last_trusted_relay_index}++ if $in_trusted;
       $self->{last_internal_relay_index}++ if $in_internal;
       next;
@@ -328,6 +333,35 @@ sub parse_received_line {
   # get rid of invalid semicolon at the end of the header
   1 while s/\s?;$//;
 
+  # a certificate name may be an attacker's text: drop the comment Postfix
+  # writes it in, which has balanced parentheses and no backslash. Only the
+  # first one can be Postfix's.
+  s/^(?>(.*?) \(Client CN ")(?:[^()]++|(\((?:[^()]++|(?2))*+\)))*+\)(?= by | \(Authenticated sender: )/$1/;
+
+  # an envelope address may be an attacker's text: make each one a single
+  # token that the patterns below can't take for the server's own words.
+  # Servers read backslashes and comments in an address in different
+  # ways. After one of those, or a quote that doesn't start a plain quoted
+  # string, the token runs to the end of the field. Inside angle brackets
+  # "[" and "]" are plain characters. A word before an address without
+  # angle brackets is the server's own only as a whole word with a space
+  # after it. The first word after "from" is the client's name. Such an
+  # address doesn't start with a bracket. After a bracket inside it the
+  # token runs to the end of the field. An escaped quote doesn't start a
+  # quoted string.
+  my $uncertain = 0;
+  s{(?|(<)((?:[^<>"\\()]|"[^"\\<>()\[\];]*")*)((?:["\\()].*)?)
+      |(?<![^\s(])(?<!^(?i:from)\ )((?i:for|envelope-(?:from|sender)|return-path:?)\ )(?=[^\s<\[\]])
+        ((?:[^\s<>"\\()\[\];,]|"[^"\\<>()\[\];]*")*)((?:["\\(\[\]].*)?)
+      |((?<!\\)(?:\\\\)*+)("(?:[^"\\]|\\.)*")(?=[.@])())}{
+    my ($pre, $addr) = ($1, $2.$3);
+    $uncertain = 1 if length $3;
+    $addr =~ tr/\x00-\x20()<>[];,:\\\x7f/!/;
+    $pre.$addr;
+  }gex;
+  # the caller stops at a line it can't use after such a token
+  $self->{rcvd_addr_uncertain} = $uncertain;
+
   my $ip = '';
   my $helo = '';
   my $rdns = '';
@@ -402,11 +436,12 @@ sub parse_received_line {
   # UTF8SMTPA and UTF8LMTPA are covered by RFC 4954 and RFC 6531,
   # with ASMTP (Authenticated SMTP) is used by Earthlink, Exim 4.34, and others
   # with HTTP should only be authenticated webmail sessions
+  # with HTTP/1.1: some webmail servers add the protocol version, Bug 8359
   # with HTTPU is used by Communigate Pro with Pronto! webmail interface
   # with HTTPS is used by Horde adjusts the Received header to say "HTTPS" when
   # a connection is made over HTTPS
   # IANA registry: https://www.iana.org/assignments/mail-parameters/mail-parameters.xhtml
-  if (/ by / && / with .{0,64}((?:ES|L|UTF8S|UTF8L)MTPS?A|ASMTP|HTTP[SU]?)(?: |;|$)/i) {
+  if (/ by / && / with .{0,64}((?:ES|L|UTF8S|UTF8L)MTPS?A|ASMTP|HTTP[SU]?)(?:(?<=HTTP)\/\d(?:\.\d)?)?(?: |;|$)/i) {
     $auth = $1;
   }
 
@@ -428,7 +463,7 @@ sub parse_received_line {
     $auth = $1;
   }
   # Sendmail, MDaemon, some webmail servers, and others
-  elsif (/authenticated/ && /^from (?>.*?(?:\](?: \([^)]*\))?\)|\)\]) )(?>.*?\()(?>.*?authenticated)(?>.*?\)).*? by/) {
+  elsif (/authenticated/ && /^from (?>.*?(?:\](?: \([^)]*\))?\)|\)\]) )(?>.*?\(authenticated\b)(?>.*?\)).*? by /) {
     $auth = 'Sendmail';
   }
   # workaround for GMX, which authenticates users but does not indicate it properly - # SMTP version
@@ -436,7 +471,7 @@ sub parse_received_line {
     $auth = "GMX ($4 / $3)";
   }
   # Critical Path Messaging Server
-  elsif (/ \(authenticated as / && /\) by .+ \(\d{1,2}\.\d\.\d{3}(?:\.\d{1,3})?\) \(authenticated as .+\) id /) {
+  elsif (/ \(authenticated as / && /^(?>.*?\) by )(?>.+? \(\d{1,2}\.\d\.\d{3}(?:\.\d{1,3})?\) \(authenticated as ).+\) id /) {
     $auth = 'CriticalPath';
   }
   # Postfix 2.3 and later with "smtpd_sasl_authenticated_header yes"
@@ -462,8 +497,9 @@ sub parse_received_line {
 # ---------------------------------------------------------------------------
 
   if (s/^from //) {
-    # try to catch enveloper senders
-    if (/(?:return-path:? |envelope-(?:sender|from)[ =])(\S+)\b/i) {
+    # try to catch envelope senders, only in a comment such as
+    # "(envelope-from <x>)", since a HELO or recipient is the client's text
+    if (/\((?:return-path:? |envelope-(?:sender|from)[ =])(\S+)\b/i) {
       $envfrom = $1;
     }
 
@@ -483,6 +519,12 @@ sub parse_received_line {
       if(/(${IP_ADDRESS}) by (\S+) \(${IP_ADDRESS}\) with HTTP \(WebMailUI\)/) {
         $ip = $1; $by = $2; goto enough;
       }
+    }
+
+    # T-Online webmail, Bug 8359
+    # Received: from 198.51.100.7:58047 by cmpweb10.aul.t-online.de with HTTP/1.1 (Lisa V8-4-3-2.0 on API V5-57-2-0); Fri, 28 Nov 25 15:01:16 +0100
+    if (/^(${IP_ADDRESS}):\d+ by (\S+) with HTTP\//) {
+      $ip = $1; $by = $2; goto enough;
     }
 
     # catch MS-ish headers here
@@ -552,7 +594,7 @@ sub parse_received_line {
       }
     }
 
-    elsif (/Exim/) {
+    elsif (/[( ]Exim/) {
       # one of the HUGE number of Exim formats :(
       # This must be scriptable.  (update: it is. cf bug 3950, 3582)
       # mss 2004-09-27: See <http://www.exim.org/exim-html-4.40/doc/html/spec_14.html#IX1315>
@@ -650,6 +692,13 @@ sub parse_received_line {
       }
     }
 
+    elsif (/ \(CommuniGate /) {
+      # Received: from [198.51.100.7] (HELO [192.168.0.136]) by mx.example.com (CommuniGate Pro SMTP 5.1.13) with ESMTPS id 9843045 for user@example.com; Wed, 09 Apr 2008 02:31:33 +0700
+      if (/^\[(${IP_ADDRESS})\] \((?:HELO|EHLO) (\S*)\) by (\S+) \(CommuniGate /) {
+        $ip = $1; $helo = $2; $by = $3; goto enough;
+      }
+    }
+
     elsif (/ \(Lotus Domino /) {
       # it seems Domino never records the rDNS: bug 5926
       if (/^(\S+) \(\[(${IP_ADDRESS})\]\) by (\S+) \(Lotus/) {
@@ -661,7 +710,8 @@ sub parse_received_line {
     # Received: from 217.137.58.28 ([217.137.58.28])
     # by webmail.ukonline.net (IMP) with HTTP
     # for <anarchyintheuk@localhost>; Sun, 11 Apr 2004 00:31:07 +0100
-    if (/\bwith HTTP\b/ &&        # more efficient split up this way
+    # Horde writes "with HTTPS" in the same format, Bug 7391
+    if (/\bwith HTTPS?\b/ &&        # more efficient split up this way
         /^(${IP_ADDRESS}) \(\[${IP_ADDRESS}\]\) by (\S+)/)
     {
       # some smarty-pants decided to fake a numeric HELO for HTTP
@@ -680,8 +730,9 @@ sub parse_received_line {
       # Received: from BAY0-HMR08.adinternal.hotmail.com (bay0-hmr08.bay0.hotmail.com [65.54.241.207]) by dogma.slashnull.org (8.11.6/8.11.6) with ESMTP id h2DBpvs24047 for <webmaster@efi.ie>; Thu, 13 Mar 2003 11:51:57 GMT
       # Received: from ran-out.mx.develooper.com (IDENT:qmailr@one.develooper.com [64.81.84.115]) by dogma.slashnull.org (8.11.6/8.11.6) with SMTP id h381Vvf19860 for <jm-cpan@jmason.org>; Tue, 8 Apr 2003 02:31:57 +0100
       # from rev.net (natpool62.rev.net [63.148.93.62] (may be forged)) (authenticated) by mail.rev.net (8.11.4/8.11.4) with ESMTP id h0KKa7d32306 for <spamassassin-talk@lists.sourceforge.net>
+      # but not: from host.example.net (HELO [192.168.0.136]) (198.51.100.7) by mx.example.com (qpsmtpd/0.96) with ESMTP (Bug 5907)
       #
-      if (/^(\S+) \((\S+) \[(${IP_ADDRESS})\].*\) by (\S+) \(/) {
+      if (/^(\S+) \((?!(?:HELO|EHLO) [^\)]*\) \()(\S+) \[(${IP_ADDRESS})\].*\) by (\S+) \(/) {
         $mta_looked_up_dns = 1;
         $helo = $1; $rdns = $2; $ip = $3; $by = $4;
         $rdns =~ s/^IDENT:([^\@]*)\@// and $ident = $1; # remove IDENT lookups
@@ -715,7 +766,7 @@ sub parse_received_line {
     }
 
     # from attbi.com (h000502e08144.ne.client2.attbi.com[24.128.27.103]) by rwcrmhc53.attbi.com (rwcrmhc53) with SMTP id <20030222193438053008f7tee>; Sat, 22 Feb 2003 19:34:39 +0000
-    if (/^(\S+) \((\S+\.\S+)\[(${IP_ADDRESS})\]\) by (\S+) /) {
+    if (/^(\S+) \(((?>\S+?\.)\S+)\[(${IP_ADDRESS})\]\) by (\S+) /) {
       $mta_looked_up_dns = 1;
       $helo = $1; $rdns = $2; $ip = $3; $by = $4;
       goto enough;
@@ -779,7 +830,7 @@ sub parse_received_line {
     # "by local.system.domain.com" always appears
     #
     # Protocol can be different from "SMTP", i.e. "RC4-SHA encrypted SMTP" or "QMQP"
-    # qmail's reported protocol shouldn't be "ESMTP", so by allowing only "with (.* )(SMTP|QMQP)"
+    # qmail's reported protocol is normally not "ESMTP", so by allowing only "with (.* )(SMTP|QMQP)"
     # we should avoid matching on some sendmailish Received: lines that reports remote IP
     # between ([218.0.185.24]) like qmail-ldap does, but use "with ESMTP".
     #
@@ -793,9 +844,11 @@ sub parse_received_line {
     #
     # Received: from 211.245.85.228  (EHLO ) (211.245.85.228) by mta232.mail.scd.yahoo.com with SMTP; Sun, 25 Jan 2004 00:24:37 -0800
     #
-    # bug 4813: make sure that the line doesn't have " id " after the
+    # bug 4813, updated for bug 7886: make sure that the line doesn't have " id " after the
     # protocol since that's a sendmail line and not qmail ...
-    if (/^\S+( \((?:HELO|EHLO) \S*\))? \((\S+\@)?\[?${IP_ADDRESS}\]?\)( \(envelope-sender <\S+>\))? by \S+( \((?:[^()]|\([^()]*\))+\))* with (.* )?(SMTP|QMQP)(?! id )/ ) {
+    if (/^\S+( \((?:HELO|EHLO) \S*\))? \((\S+\@)?\[?${IP_ADDRESS}\]?\)( \(envelope-sender <\S+>\))? by \S+( \((?:[^()]|\([^()]*\))+\))* with (.* )?(SMTP|QMQP)(?! id )/ ||
+        /^\S+( \((?:HELO|EHLO) \S*\))? \((\S+\@)?\[?${IP_ADDRESS}\]?\)( \(envelope-sender <\S+>\))? by \S+ \(qmail[^()]*\) with ESMTP(?:S|A|SA)?\b(?! id )/ ||
+        /^\S+( \((?:HELO|EHLO) \S*\))? \(\[${IP_ADDRESS}\]\) by \S+ with ESMTP\/TLS\/[^\s;]+(?:;|$)/ ) {
        if (/^(\S+) \((?:HELO|EHLO) ([^ \(\)]*)\) \((\S*)\@\[?(${IP_ADDRESS})\]?\)( \(envelope-sender <\S+>\))? by (\S+)/) {
          $rdns = $1; $helo = $2; $ident = $3; $ip = $4; $by = $6;
        }
@@ -1174,10 +1227,10 @@ sub parse_received_line {
     if (/^127\.0\.0\.1 \(AVG SMTP \S+ \[\S+\]\)/) { return 0; }
 
     # from qmail-scanner-general-admin@lists.sourceforge.net by alpha by uid 7791 with qmail-scanner-1.14 (spamassassin: 2.41. Clear:SA:0(-4.1/5.0):. Processed in 0.209512 secs)
-    if (/^\S+\@\S+ by \S+ by uid \S+ /) { return 0; }
+    if (/^\S[^\s\@]*\@\S++ by \S+ by uid \S+ /) { return 0; }
 
     # Received: from DSmith1204@aol.com by imo-m09.mx.aol.com (mail_out_v34.13.) id 7.53.208064a0 (4394); Sat, 11 Jan 2003 23:24:31 -0500 (EST)
-    if (/^\S+\@\S+ by \S+ /) { return 0; }
+    if (/^\S[^\s\@]*\@\S++ by \S+ /) { return 0; }
 
     # Received: from Unknown/Local ([?.?.?.?]) by mailcity.com; Fri, 17 Jan 2003 15:23:29 -0000
     if (/^Unknown\/Local \(/) { return 0; }
@@ -1193,7 +1246,7 @@ sub parse_received_line {
     if (/^\S+ \((?:\S+\@)?${LOCALHOST}\) /) { return 0; }
 
     # Received: from casper.ghostscript.com (raph@casper [127.0.0.1]) h148aux8016336verify=FAIL); Tue, 4 Feb 2003 00:36:56 -0800
-    if (/^\S+ \(\S+\@\S+ \[${LOCALHOST}\]\) /) { return 0; }
+    if (/^\S+ \(\S[^\s\@]*\@\S++ \[${LOCALHOST}\]\) /) { return 0; }
 
     # Received: from (AUTH: e40a9cea) by vqx.net with esmtp (courier-0.40) for <asrg@ietf.org>; Mon, 03 Mar 2003 14:49:28 +0000
     if (/^\(AUTH: \S+\) by \S+ with /) { return 0; }
@@ -1227,7 +1280,7 @@ sub parse_received_line {
         $envfrom =~ s/(?<!>)>*+\s*+$//gs;
         $envfrom =~ s/[\s\000\#\[\]\(\)\<\>\|]/!/gs;
       }
-      $self->{qmail_scanner_env_from} = $envfrom; # hack!
+      $self->{qmail_scanner_env_from} = $self->_limit_relay_field($envfrom); # hack!
       return 0;
     }
 
@@ -1381,8 +1434,10 @@ enough:
 
   # remove "::ffff:" prefix from IPv4-mapped-in-IPv6 addresses,
   # so we can treat them simply as IPv4 addresses
-  # (only handles 'alternative form', not 'preferred form' - to be improved)
   $ip =~ s/^0*:0*:(?:0*:)*ffff:(\d+\.\d+\.\d+\.\d+)$/$1/i;
+  # the same for one in hexadecimal, such as ::ffff:c000:201
+  $ip =~ s/^0*:0*:(?:0*:)*ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/
+    join('.', unpack('C4', pack('n2', hex($1), hex($2))))/xie;
 
   $by =~ s/\;$//;
 
@@ -1401,6 +1456,12 @@ enough:
     $envfrom =~ s/(?<!>)>*+\s*+$//gs;
     $envfrom =~ s/$strip_chars/!/gs;
   }
+  # auth is built with spaces and parentheses
+  $id =~ s/$strip_chars/!/gs;
+  $auth =~ tr/[]/!/;
+
+  $_ = $self->_limit_relay_field($_)
+    foreach ($rdns, $helo, $by, $ident, $envfrom, $id, $auth);
 
   my $relay = {
     ip => $ip,
@@ -1436,6 +1497,16 @@ enough:
 
   # add it to an internal array so Eval tests can use it
   return $relay;
+}
+
+# cut a relay field to MAX_RELAY_FIELD_LENGTH bytes; a cut field ends in
+# "!", so that it can't be taken for a shorter name or address
+sub _limit_relay_field {
+  my ($self, $value) = @_;
+  return $value
+    unless defined $value && length($value) > MAX_RELAY_FIELD_LENGTH;
+  $self->{relay_field_truncated} = 1;
+  return substr($value, 0, MAX_RELAY_FIELD_LENGTH - 1) . '!';
 }
 
 sub make_relay_as_string {

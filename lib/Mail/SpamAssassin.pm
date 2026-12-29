@@ -87,7 +87,7 @@ use Time::HiRes qw(time);
 use Cwd;
 use Config;
 
-our $VERSION = "4.000003";      # update after release (same format as perl $])
+our $VERSION = "4.000004";      # update after release (same format as perl $])
 our $IS_DEVEL_BUILD = 1;        # 1 for devel build 
 # our $IS_DEVEL_BUILD = 0;        # 0 for release versions including rc & pre releases
 
@@ -492,6 +492,9 @@ which holds the entire contents of the message;  and $parse_now, which
 specifies whether or not to create a MIME tree at parse time or later
 as necessary.
 
+The returned object holds its own copy of the message, so the caller
+may discard or reuse I<$message> once parse() returns.
+
 The I<$parse_now> option, by default, is set to false (0).  This
 allows SpamAssassin to not have to generate the tree of internal
 data nodes if the information is not going to be used.  This is
@@ -617,6 +620,7 @@ sub parse {
   }
 
   Mail::SpamAssassin::Util::clear_content_type_cache();
+  Mail::SpamAssassin::Util::clear_charset_names();
   my $msg = Mail::SpamAssassin::Message->new({
     message=>$message, parsenow=>$parsenow,
     normalize=>$self->{conf}->{normalize_charset},
@@ -841,9 +845,11 @@ sub finish_learner {
   1;
 }
 
-=item $f-E<gt>dump_bayes_db()
+=item $f-E<gt>dump_bayes_db($magic, $toks [, $regex])
 
-Dump the contents of the Bayes DB
+Print the contents of the Bayes DB: the non-token data if I<$magic> is
+true, and the tokens if I<$toks> is true.  The tokens are stored as
+hashes, which I<$regex> cannot usefully select.  Returns true on success.
 
 =cut
 
@@ -852,9 +858,12 @@ sub dump_bayes_db {
   $self->{bayes_scanner}->dump_bayes_db(@opts) if $self->{bayes_scanner};
 }
 
-=item $f-E<gt>dump_neuralnetwork_db()
+=item $f-E<gt>dump_neuralnetwork_db($magic, $toks [, $regex])
 
-Dump the contents of the NeuralNetwork plugin's data/stats.
+Print the contents of the NeuralNetwork plugin's data: the counts and
+model information if I<$magic> is true, and the vocabulary terms if
+I<$toks> is true, limited to those matching I<$regex> if given.  Returns
+true on success.
 
 =cut
 
@@ -1280,10 +1289,10 @@ sub remove_spamassassin_markup {
 
       # Ok, we're in the mime header ...  Capture the appropriate headers...
       $flag = 1;
-      if ( $msg[$i] =~ /^Content-Type:\s+(.+?)\s*$/i ) {
+      if ( $msg[$i] =~ /^Content-Type:\s++(.*\S)\s*$/i ) {
         $ct = $1;
       }
-      elsif ( $msg[$i] =~ /^Content-Description:\s+(.+?)\s*$/i ) {
+      elsif ( $msg[$i] =~ /^Content-Description:\s++(.*\S)\s*$/i ) {
         $cd = $1;
       }
     }
@@ -1335,16 +1344,16 @@ sub remove_spamassassin_markup {
   if ($hdrs =~ /^X-Spam-Prev-Subject:\s*\(nonexistent\)$/m
         && $hdrs !~ /^Subject:.*\(nonexistent\).*$/m)
   {
-    $hdrs =~ s/(^|\n)X-Spam-Prev-Subject:\s*\(nonexistent\)\n/$1\n/s;
-    $hdrs =~ s/(^|\n)Subject:\s*[ \t]*.*\n(?:\s+\S.*\n)*/$1\n/s;
+    $hdrs =~ s/^X-Spam-Prev-Subject:.*\n(?:[ \t].*\n)*//gm;
+    $hdrs =~ s/^Subject:.*\n(?:[ \t].*\n)*//m;
   }
 
   # 3.0 version -- revert from X-Spam-Prev to original ...
-  while ($hdrs =~ s/^X-Spam-Prev-(([^:]+:)[ \t]*.*\n(?:\s+\S.*\n)*)//m) {
+  while ($hdrs =~ s/^X-Spam-Prev-(([^:]+:)[ \t]*.*\n(?:[ \t].*\n)*)//m) {
     my($hdr, $name) = ($1,$2);
 
     # If the rewritten version doesn't exist, we should deal with it anyway...
-    unless ($hdrs =~ s/^$name[ \t]*.*\n(?:\s+\S.*\n)*/$hdr/m) {
+    unless ($hdrs =~ s/^\Q$name\E[ \t]*.*\n(?:[ \t].*\n)*/$hdr/m) {
       $hdrs =~ s/\n\n/\n$hdr\n/;
     }
   }

@@ -66,7 +66,7 @@ encrypted documents.
 
 =head1 REQUIREMENT
 
-This plugin requires the Archive::Zip perl module.
+This plugin requires the Archive::Zip perl module, version 1.34 or later.
 
 =head1 USER PREFERENCES
 
@@ -81,6 +81,7 @@ use strict;
 use warnings;
 
 use Mail::SpamAssassin::Plugin;
+use Mail::SpamAssassin::Constants qw(MAX_ZIP_HEADERS);
 use Mail::SpamAssassin::Util qw(compile_regexp);
 use Mail::SpamAssassin::Util::Zip;
 
@@ -108,8 +109,7 @@ my $encrypted_marker = "\x45\x00\x6e\x00\x63\x00\x72\x00\x79\x00\x70\x00\x74\x00
 # Excel .xls marker present only on unencrypted files
 my $workbook_marker = "\x57\x00\x6f\x00\x72\x00\x6b\x00\x62\x00\x6f\x00\x6f\x00\x6b\x00";
 # .exe file downloaded from external website
-my $exe_marker1 = "\x00(https?://[-a-z0-9+&@#/%?=~_|!:,.;]{5,1000}[-a-z0-9+&@#/%=~_|]{5,1000}\.(?:exe|cmd|bat))[\x06|\x00]";
-my $exe_marker2 = "URLDownloadToFileA";
+my $exe_marker1 = "\x00(https?://[-a-z0-9+&@#/%?=~_|!:,.;]{5,1995}[-a-z0-9+&@#/%=~_|]{5}\\.(?:exe|cmd|bat))[\x06|\x00]";
 
 # CVE-2021-40444 marker
 my $mhtml_marker1 = "^MHTML:&#x48;&#x54;&#x50;&#x3a;&#x5c;&#x5c;&#x31;&";
@@ -143,7 +143,7 @@ sub new {
   $self->register_method_priority ("parsed_metadata", -1);
 
   if (!Mail::SpamAssassin::Util::Zip::HAS_ARCHIVE_ZIP) {
-    warn "OLEVBMacro: check_zip not supported, required module Archive::Zip missing\n";
+    warn "OLEVBMacro: check_zip not supported, required module Archive::Zip 1.34 or later not available\n";
   }
 
   return $self;
@@ -353,14 +353,14 @@ download files from the Office document.
 
   push(@cmds, {
     setting => 'olemacro_download_marker',
-    default => qr/(?:cmd(?:\.exe)? \/c ms\^h\^ta ht\^tps?:\/\^\/)/,
+    default => qr/(?:cmd(?:\.exe)? \/c ms\^h\^ta ht\^tps?:\/\^\/)/i,
     type => $Mail::SpamAssassin::Conf::CONF_TYPE_STRING,
     code => sub {
       my ($self, $key, $value, $line) = @_;
       unless (defined $value && $value !~ /^$/) {
         return $Mail::SpamAssassin::Conf::MISSING_REQUIRED_VALUE;
       }
-      my ($rec, $err) = compile_regexp($value, 0);
+      my ($rec, $err) = compile_regexp("(?i)$value", 0);
       if (!$rec) {
         dbg("config: invalid olemacro_download_marker '$value': $err");
         return $Mail::SpamAssassin::Conf::INVALID_VALUE;
@@ -563,6 +563,8 @@ sub _check_attachments {
       _check_csv($pms, $name, $data);
     }
 
+    $pms->{olemacro_zip_bytes} = 0;
+
     # zip extensions
     if ($name =~ /$conf->{olemacro_zips}/i) {
       dbg("Found zip attachment with name \"$name\"");
@@ -619,7 +621,7 @@ sub _check_download_marker {
 
   return 0 unless $pms->{conf}->{eval_to_rule}->{check_olemacro_download_exe};
 
-  if ((index($data, $exe_marker2) && $data =~ /$exe_marker1/i)
+  if ($data =~ /$exe_marker1/i
        || $data =~ /($pms->{conf}->{olemacro_download_marker})/i) {
     my $uri = defined $1 ? $1 : $2;
     dbg("Found URI that triggers a download in \"$name\": $uri");
@@ -758,7 +760,7 @@ sub _check_zip {
   return 1;
 }
 
-# Uncompress a zip member within olemacro_max_file and the message total of
+# Uncompress a zip member within olemacro_max_file and the attachment total of
 # olemacro_max_file * olemacro_num_zip, counting every byte uncompressed
 sub _zip_member_contents {
   my ($pms, $member) = @_;
@@ -782,7 +784,7 @@ sub _zip_member_contents {
 sub _open_zip_handle {
   my ($data) = @_;
 
-  my $zip = Mail::SpamAssassin::Util::Zip::open_zip(\$data);
+  my $zip = Mail::SpamAssassin::Util::Zip::open_zip(\$data, MAX_ZIP_HEADERS);
   # as we cannot read it its not a zip (or too big/corrupted)
   # so skip processing.
   dbg("cannot read zipfile") unless defined $zip;
@@ -845,8 +847,8 @@ sub _check_macrotype_doc {
     }
   }
 
-  # Look for a member named [Content_Types].xml and do checks
-  if (my $ctypesxml = $zip->memberNamed('[Content_Types].xml')) {
+  # Look for members named [Content_Types].xml and do checks
+  foreach my $ctypesxml ($zip->membersMatching('^\[Content_Types\]\.xml$')) {
     dbg('Found [Content_Types].xml file');
     $is_doc = 1;
     if (!$pms->{olemacro_exists}) {
@@ -865,8 +867,10 @@ sub _check_macrotype_doc {
     my @relations = split(/Relationship\s/, $data);
     $is_doc = 1 if @relations;
     foreach my $rl (@relations) {
-      if ($rl =~ /Target=\"([^"]*)\".*?TargetMode=\"External\"/is) {
-        my $uri = $1;
+      # as /Target=\"([^"]*)\".*?TargetMode=\"External\"/is, in linear time:
+      # only the first Target can be followed by TargetMode="External"
+      my $uri = $rl =~ /Target=\"([^"]*)\"/gi ? $1 : undef;
+      if (defined $uri && $rl =~ /TargetMode=\"External\"/gi) {
         dbg("Found target uri: $uri");
         if ($uri =~ /(?:$mhtml_marker1|$mhtml_marker2)/i) {
           if (keys %{$pms->{olemacro_mhtml_uri}} < 5) {

@@ -250,8 +250,8 @@ The key-value option pairs that can be used are: opt_scanprob, opt_after,
 opt_before.  See the constructor method's documentation for more information
 on their effects.
 
-run() returns 0 if there was an error (can't open a file, etc,) and 1 if there
-were no errors.
+run() returns 0 if there was an error (can't open a file, etc.) and no message
+was processed. Otherwise it returns 1.
 
 =over 4
 
@@ -276,6 +276,7 @@ Path to file or directory.  File globbing is allowed using the
 standard csh-style globbing (see C<perldoc -f glob>).  C<~> at the
 front of the value will be replaced by the C<HOME> environment
 variable.  Escaped whitespace is protected as well.
+A path that exists as given is used without globbing.
 
 B<NOTE:> C<~user> is not allowed.
 
@@ -293,6 +294,8 @@ sub run {
     warn "archive-iterator: set_functions never called";
     return 0;
   }
+
+  $self->{access_problem} = 0;
 
   # Find some uncompressors (gzip is handled with IO::Zlib)
   foreach ('bzip2','xz','lz4','lzip','lzop') {
@@ -323,16 +326,12 @@ sub run {
 sub _run {
   my ($self, $messages) = @_;
 
-  my $messages_run = 0;
   while (my $message = shift @{$messages}) {
     my($class, undef, $date, undef, $result) = $self->_run_message($message);
-    if ($result) {
-      $messages_run++;
-      &{$self->{result_sub}}($class, $result, $date);
-    }
+    &{$self->{result_sub}}($class, $result, $date) if $result;
   }
-  # Return success if at least some files were processed through
-  return $messages_run > 0;
+  # Return success if no problem with access was found (bugs 3754, 8146)
+  return !$self->{access_problem};
 }
 
 ############################################################################
@@ -371,7 +370,7 @@ sub _run_file {
     # note that -s can only deal with files, it returns 0 on char.spec. STDIN
     info("archive-iterator: skipping large message: ".
          "file size %d, limit %d bytes", -s _, $opt_max_size);
-    close $fh  or die "error closing input file: $!";
+    close $fh;  # can fail for a decompressor that has more to write (bug 8303)
     return;
   }
 
@@ -385,7 +384,7 @@ sub _run_file {
     if ($opt_max_size && $len > $opt_max_size) {
       info("archive-iterator: skipping large message: read %d, limit %d bytes",
            $len, $opt_max_size);
-      close $fh  or die "error closing input file: $!";
+      close $fh;  # can fail for a decompressor that has more to write (bug 8303)
       return;
     }
     $str .= $inbuf;
@@ -519,7 +518,7 @@ sub _scan_targets {
 
   foreach my $target (@${targets}) {
     if (!defined $target) {
-      warn "archive-iterator: invalid (undef) value in target list";
+      $self->_access_warn("archive-iterator: invalid (undef) value in target list");
       next;
     }
 
@@ -538,17 +537,17 @@ sub _scan_targets {
 
     # "class"
     if (!defined $format) {
-      warn "archive-iterator: invalid (undef) format in target list, $target";
+      $self->_access_warn("archive-iterator: invalid (undef) format in target list, $target");
       next;
     }
     # "class:format"
     if (!defined $rawloc) {
-      warn "archive-iterator: invalid (undef) raw location in target list, $target";
+      $self->_access_warn("archive-iterator: invalid (undef) raw location in target list, $target");
       next;
     }
 
     if ($rawloc eq '-') {
-      warn 'archive-iterator: raw location "-" is not supported';
+      $self->_access_warn('archive-iterator: raw location "-" is not supported');
       next;
     }
 
@@ -576,7 +575,7 @@ sub _scan_targets {
 	# detect the format
         my $stat_errn = stat($location) ? 0 : int($!);
         if ($stat_errn != 0) {
-          warn "archive-iterator: no access to $location: $!\n";
+          $self->_access_warn("archive-iterator: no access to $location: $!\n");
           next;
         }
         elsif (-d _) {
@@ -605,7 +604,7 @@ sub _scan_targets {
         $method = \&_scan_mbx;
       }
       else {
-	warn "archive-iterator: format $thisformat (from $format) unknown!";
+	$self->_access_warn("archive-iterator: format $thisformat (from $format) unknown!");
         next;
       }
 
@@ -613,6 +612,13 @@ sub _scan_targets {
       &{$method}($self, $class, $location, $bkfunc);
     }
   }
+}
+
+# warn about a problem that run() has to report
+sub _access_warn {
+  my ($self, $msg) = @_;
+  $self->{access_problem} = 1;
+  warn $msg;
 }
 
 sub _mail_open {
@@ -629,7 +635,7 @@ sub _mail_open {
     if ($ignore_missing && $! == ENOENT) {
       dbg("archive-iterator: no access to $file: $!");
     } else {
-      warn "archive-iterator: no access to $file: $!\n"
+      $self->_access_warn("archive-iterator: no access to $file: $!\n")
     }
     return;
   }
@@ -644,13 +650,13 @@ sub _mail_open {
       dbg("archive-iterator: detected gzip file $file, reopening with IO::Zlib");
       close $fh  or die "error closing input file: $!";
       eval { require IO::Zlib; };
-      if ($@) { warn "archive-iterator: IO::Zlib required for $file: $@\n"; return; }
+      if ($@) { $self->_access_warn("archive-iterator: IO::Zlib required for $file: $@\n"); return; }
       $fh = IO::Zlib->new($file, "rb");
       if (!$fh) {
         if ($ignore_missing && $! == ENOENT) {
           dbg("archive-iterator: no access to $file: $!");
         } else {
-          warn "archive-iterator: no access to $file: $!\n";
+          $self->_access_warn("archive-iterator: no access to $file: $!\n");
         }
         return;
       }
@@ -660,11 +666,11 @@ sub _mail_open {
       dbg("archive-iterator: detected bzip2 file $file, reopening with bzip2");
       close $fh  or die "error closing input file: $!";
       if (!$self->{bzip2_path}) {
-        warn "archive-iterator: bzip2 executable required for $file\n";
+        $self->_access_warn("archive-iterator: bzip2 executable required for $file\n");
         return;
       }
       if (!open($fh, '-|', $self->{bzip2_path}, '-cd', $file)) {
-        warn "archive-iterator: no access to $file: $!\n";
+        $self->_access_warn("archive-iterator: no access to $file: $!\n");
         return;
       }
       binmode $fh  or die "cannot set input file to binmode: $!";
@@ -674,11 +680,11 @@ sub _mail_open {
       dbg("archive-iterator: detected xz file $file, reopening with xz");
       close $fh  or die "error closing input file: $!";
       if (!$self->{xz_path}) {
-        warn "archive-iterator: xz executable required for $file\n";
+        $self->_access_warn("archive-iterator: xz executable required for $file\n");
         return;
       }
       if (!open($fh, '-|', $self->{xz_path}, '-cd', $file)) {
-        warn "archive-iterator: no access to $file: $!\n";
+        $self->_access_warn("archive-iterator: no access to $file: $!\n");
         return;
       }
       binmode $fh  or die "cannot set input file to binmode: $!";
@@ -688,11 +694,11 @@ sub _mail_open {
       dbg("archive-iterator: detected lz4 file $file, reopening with lz4");
       close $fh  or die "error closing input file: $!";
       if (!$self->{lz4_path}) {
-        warn "archive-iterator: lz4 executable required for $file\n";
+        $self->_access_warn("archive-iterator: lz4 executable required for $file\n");
         return;
       }
       if (!open($fh, '-|', $self->{lz4_path}, '-cd', $file)) {
-        warn "archive-iterator: no access to $file: $!\n";
+        $self->_access_warn("archive-iterator: no access to $file: $!\n");
         return;
       }
       binmode $fh  or die "cannot set input file to binmode: $!";
@@ -702,11 +708,11 @@ sub _mail_open {
       dbg("archive-iterator: detected lzip file $file, reopening with lzip");
       close $fh  or die "error closing input file: $!";
       if (!$self->{lzip_path}) {
-        warn "archive-iterator: lzip executable required for $file\n";
+        $self->_access_warn("archive-iterator: lzip executable required for $file\n");
         return;
       }
       if (!open($fh, '-|', $self->{lzip_path}, '-cd', $file)) {
-        warn "archive-iterator: no access to $file: $!\n";
+        $self->_access_warn("archive-iterator: no access to $file: $!\n");
         return;
       }
       binmode $fh  or die "cannot set input file to binmode: $!";
@@ -716,11 +722,11 @@ sub _mail_open {
       dbg("archive-iterator: detected lzo file $file, reopening with lzop");
       close $fh  or die "error closing input file: $!";
       if (!$self->{lzop_path}) {
-        warn "archive-iterator: lzop executable required for $file\n";
+        $self->_access_warn("archive-iterator: lzop executable required for $file\n");
         return;
       }
       if (!open($fh, '-|', $self->{lzop_path}, '-cd', $file)) {
-        warn "archive-iterator: no access to $file: $!\n";
+        $self->_access_warn("archive-iterator: no access to $file: $!\n");
         return;
       }
       binmode $fh  or die "cannot set input file to binmode: $!";
@@ -874,7 +880,7 @@ sub _scan_directory {
       dbg("archive-iterator: no access to $file: $!");
     }
     elsif ($stat_errn != 0) {
-      warn "archive-iterator: no access to $file: $!\n";
+      $self->_access_warn("archive-iterator: no access to $file: $!\n");
     }
     elsif (-f _ || -c _ || -p _) {
       $self->_scan_file($class, $file, $bkfunc);
@@ -883,7 +889,7 @@ sub _scan_directory {
       push(@subdirs, $file);
     }
     else {
-      warn "archive-iterator: $file is not a plain file or directory\n";
+      $self->_access_warn("archive-iterator: $file is not a plain file or directory\n");
     }
   }
   undef @files;  # release storage
@@ -907,7 +913,7 @@ sub _scan_file {
   # it's faster to perform lookups in the cache, and more accurate
   if (!defined $AICache) {
     my @s = stat($mail);
-    @s  or warn "archive-iterator: no access to $mail: $!";
+    @s  or $self->_access_warn("archive-iterator: no access to $mail: $!");
     return unless $self->_message_is_useful_by_file_modtime($s[9]);
   }
 
@@ -918,7 +924,7 @@ sub _scan_file {
       # contain extraneous dirs etc.
       my $stat_errn = stat($mail) ? 0 : int($!);
       if ($stat_errn != 0) {
-        warn "archive-iterator: no access to $mail: $!";
+        $self->_access_warn("archive-iterator: no access to $mail: $!");
         return;
       }
       elsif (!-f _) {
@@ -963,11 +969,8 @@ sub _scan_mailbox {
   my @files;
 
   my $stat_errn = stat($folder) ? 0 : int($!);
-  if ($stat_errn == ENOENT) {
-    # no longer there?
-  }
-  elsif ($stat_errn != 0) {
-    warn "archive-iterator: no access to $folder: $!";
+  if ($stat_errn != 0) {
+    $self->_access_warn("archive-iterator: no access to $folder: $!");
   }
   elsif (-f _) {
     push(@files, $folder);
@@ -976,7 +979,7 @@ sub _scan_mailbox {
     # passed a directory of mboxes
     $folder =~ s/\/\s*$//; #Remove trailing slash, if there
     if (!opendir(DIR, $folder)) {
-      warn "archive-iterator: can't open '$folder' dir: $!\n";
+      $self->_access_warn("archive-iterator: can't open '$folder' dir: $!\n");
       return;
     }
     while ($_ = readdir(DIR)) {
@@ -987,7 +990,7 @@ sub _scan_mailbox {
         # no longer there?
       }
       elsif ($stat_errn != 0) {
-        warn "archive-iterator: no access to $folder/$_: $!";
+        $self->_access_warn("archive-iterator: no access to $folder/$_: $!");
       }
       elsif (-f _) {
 	push(@files, "$folder/$_");
@@ -996,18 +999,18 @@ sub _scan_mailbox {
     closedir(DIR)  or die "error closing directory $folder: $!";
   }
   else {
-    warn "archive-iterator: $folder is not a plain file or directory: $!";
+    $self->_access_warn("archive-iterator: $folder is not a plain file or directory: $!");
   }
 
   foreach my $file (@files) {
     $self->_bump_scan_progress();
     if ($file =~ /\.(?:gz|bz2|xz|lz[o4]?)$/i) {
-      warn "archive-iterator: compressed mbox folders are not supported at this time\n";
+      $self->_access_warn("archive-iterator: compressed mbox folders are not supported at this time\n");
       next;
     }
 
     my @s = stat($file);
-    @s  or warn "archive-iterator: no access to $file: $!";
+    @s  or $self->_access_warn("archive-iterator: no access to $file: $!");
     next unless $self->_message_is_useful_by_file_modtime($s[9]);
 
     my $info = {};
@@ -1090,11 +1093,8 @@ sub _scan_mbx {
   my (@files, $fp);
 
   my $stat_errn = stat($folder) ? 0 : int($!);
-  if ($stat_errn == ENOENT) {
-    # no longer there?
-  }
-  elsif ($stat_errn != 0) {
-    warn "archive-iterator: no access to $folder: $!";
+  if ($stat_errn != 0) {
+    $self->_access_warn("archive-iterator: no access to $folder: $!");
   }
   elsif (-f _) {
     push(@files, $folder);
@@ -1103,7 +1103,7 @@ sub _scan_mbx {
     # got passed a directory full of mbx folders.
     $folder =~ s/\/\s*$//; # remove trailing slash, if there is one
     if (!opendir(DIR, $folder)) {
-      warn "archive-iterator: can't open '$folder' dir: $!\n";
+      $self->_access_warn("archive-iterator: can't open '$folder' dir: $!\n");
       return;
     }
     while ($_ = readdir(DIR)) {
@@ -1114,7 +1114,7 @@ sub _scan_mbx {
         # no longer there?
       }
       elsif ($stat_errn != 0) {
-        warn "archive-iterator: no access to $folder/$_: $!";
+        $self->_access_warn("archive-iterator: no access to $folder/$_: $!");
       }
       elsif (-f _) {
 	push(@files, "$folder/$_");
@@ -1123,19 +1123,19 @@ sub _scan_mbx {
     closedir(DIR)  or die "error closing directory $folder: $!";
   }
   else {
-    warn "archive-iterator: $folder is not a plain file or directory: $!";
+    $self->_access_warn("archive-iterator: $folder is not a plain file or directory: $!");
   }
 
   foreach my $file (@files) {
     $self->_bump_scan_progress();
 
     if ($folder =~ /\.(?:gz|bz2|xz|lz[o4]?)$/i) {
-      warn "archive-iterator: compressed mbx folders are not supported at this time\n";
+      $self->_access_warn("archive-iterator: compressed mbx folders are not supported at this time\n");
       next;
     }
 
     my @s = stat($file);
-    @s  or warn "archive-iterator: no access to $file: $!";
+    @s  or $self->_access_warn("archive-iterator: no access to $file: $!");
     next unless $self->_message_is_useful_by_file_modtime($s[9]);
 
     my $info = {};
@@ -1256,6 +1256,9 @@ sub _bump_scan_progress {
       }
     }
     $path =~ s,^~/,${home}/,;
+
+    # a path that exists as given is used as is (bug 8145)
+    return $path if -e $path;
 
     # protect/escape spaces: ./Mail/My Letters => ./Mail/My\ Letters
     $path =~ s/(?<!\\)(\s)/\\$1/g;

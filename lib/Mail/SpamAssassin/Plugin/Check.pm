@@ -112,7 +112,8 @@ sub check_main {
   # Make sure priority -100 exists for launching DNS
   $conf->{priorities}->{-100} ||= 1 if $do_dns;
 
-  my @priorities = sort { $a <=> $b } keys %{$conf->{priorities}};
+  # only integer priorities: each is written into the names of compiled methods
+  my @priorities = sort { $a <=> $b } grep { /^-?\d+\z/ } keys %{$conf->{priorities}};
   foreach my $priority (@priorities) {
     # no need to run if there are no priorities at this level.  This can
     # happen in Conf.pm when we switch a rule from one priority to another
@@ -458,6 +459,11 @@ sub run_generic_tests {
     $self->add_evalstr($pms,
                        $self->start_rules_plugin_code($ruletype, $priority) );
     while (my($rulename, $test) = each %{$opts{testhash}->{$priority}}) {
+      # the name is written into the code compiled below: rule names only
+      if ($rulename !~ IS_RULENAME) {
+        dbg("rules: skipping $ruletype rule with invalid name: $rulename");
+        next;
+      }
       $opts{loop_body}->($self, $pms, $conf, $rulename, $test, %nopts);
     }
     if (defined $opts{post_loop_body}) {
@@ -688,6 +694,11 @@ sub do_head_tests {
     # setup the function to run the rules
     while(my($k,$v) = each %ordered) {
       my($hdrname, $def) = split(/\t/, $k, 2);
+      # written into the code below: only what add_test accepts
+      if ($hdrname !~ /^[\w.-]+(?::[a-z]+){0,2}\z/) {
+        dbg("rules: skipping header rules with invalid header name: $hdrname");
+        next;
+      }
       # get() might already include newlines, join accordingly (Bug 8121)
       $self->push_evalstr_prefix($pms, '
         if (scalar(@harr = $self->get(q{'.$hdrname.'}))) {
@@ -721,7 +732,7 @@ sub do_head_tests {
                 $whlast = 'last if ++$hits >= '.untaint_var($1).';';
               }
             }
-            $expr = '$hval '.$op.' /$test_qr/'.$matchg.'p';
+            $expr = '$hval '.$op.' /$test_qr/'.$matchg.$self->once_flag($conf, $rulename).'p';
           }
 
           # Make sure rule is marked ready for meta rules
@@ -796,7 +807,7 @@ sub do_body_tests {
       $sub .= '
         pos $l = 0;
         '.$self->hash_line_for_rule($pms, $rulename).'
-        while ($l =~ /$test_qr/gp) {
+        while ($l =~ /$test_qr/g'.$self->once_flag($conf, $rulename).'p) {
           '.$self->capture_plugin_code().'
           $self->got_hit(q{'.$rulename.'}, "BODY: ", ruletype => "body");
           '. $self->hit_rule_plugin_code($pms, $rulename, "body", "") . '
@@ -818,7 +829,7 @@ sub do_body_tests {
       }
       $sub .= '
         '.$self->hash_line_for_rule($pms, $rulename).'
-        if ($l =~ /$test_qr/p) {
+        if ($l =~ /$test_qr/'.$self->once_flag($conf, $rulename).'p) {
           '.$self->capture_plugin_code().'
           $self->got_hit(q{'.$rulename.'}, "BODY: ", ruletype => "body");
           '. $self->hit_rule_plugin_code($pms, $rulename, "body", "last") .'
@@ -874,7 +885,7 @@ sub do_uri_tests {
       uri_'.$loopid.': foreach my $l (@_) {
         pos $l = 0;
         '.$self->hash_line_for_rule($pms, $rulename).'
-        while ($l =~ /$test_qr/gp) {
+        while ($l =~ /$test_qr/g'.$self->once_flag($conf, $rulename).'p) {
            '.$self->capture_plugin_code().'
            $self->got_hit(q{'.$rulename.'}, "URI: ", ruletype => "uri");
            '. $self->hit_rule_plugin_code($pms, $rulename, "uri", "") . '
@@ -886,7 +897,7 @@ sub do_uri_tests {
       $sub .= '
       foreach my $l (@_) {
         '.$self->hash_line_for_rule($pms, $rulename).'
-          if ($l =~ /$test_qr/p) {
+          if ($l =~ /$test_qr/'.$self->once_flag($conf, $rulename).'p) {
            '.$self->capture_plugin_code().'
            $self->got_hit(q{'.$rulename.'}, "URI: ", ruletype => "uri");
            '. $self->hit_rule_plugin_code($pms, $rulename, "uri", "last") .'
@@ -940,7 +951,7 @@ sub do_rawbody_tests {
       rawbody_'.$loopid.': foreach my $l (@_) {
         pos $l = 0;
         '.$self->hash_line_for_rule($pms, $rulename).'
-        while ($l =~ /$test_qr/gp) {
+        while ($l =~ /$test_qr/g'.$self->once_flag($conf, $rulename).'p) {
            '.$self->capture_plugin_code().'
            $self->got_hit(q{'.$rulename.'}, "RAW: ", ruletype => "rawbody");
            '. $self->hit_rule_plugin_code($pms, $rulename, "rawbody", "") . '
@@ -953,7 +964,7 @@ sub do_rawbody_tests {
       $sub .= '
       foreach my $l (@_) {
         '.$self->hash_line_for_rule($pms, $rulename).'
-        if ($l =~ /$test_qr/p) {
+        if ($l =~ /$test_qr/'.$self->once_flag($conf, $rulename).'p) {
            '.$self->capture_plugin_code().'
            $self->got_hit(q{'.$rulename.'}, "RAW: ", ruletype => "rawbody");
            '. $self->hit_rule_plugin_code($pms, $rulename, "rawbody", "last") . '
@@ -1120,7 +1131,6 @@ sub run_eval_tests {
   # look these up once in advance to save repeated lookups in loop below
   my $evalhash = $conf->{$evalname}->{$priority};
   my $tflagsref = $conf->{tflags};
-  my $scoresref = $conf->{scores};
   my $eval_pluginsref = $conf->{eval_plugins};
   my $have_ran_rule = $self->{main}->have_plugin("ran_rule");
 
@@ -1156,13 +1166,15 @@ sub run_eval_tests {
       }
     }
  
-    # skip if score zeroed
-    next if !$scoresref->{$rulename};
-
     my $function = untaint_var($test->[0]); # was validated with \w+
     if (!$function) {
       warn "rules: no eval function defined for $rulename\n";
       $pms->{rule_errors}++;
+      next;
+    }
+    # both names are written into the code compiled below
+    if ($rulename !~ IS_RULENAME || $function !~ /^\w+\z/) {
+      dbg("rules: skipping eval rule with invalid name: $rulename $function");
       next;
     }
  
@@ -1391,6 +1403,15 @@ sub ran_rule_plugin_code {
   }
 
   return $code;
+}
+
+# The /o flag saves a check of the pattern at every line. The pattern of a rule
+# with %{TAGNAME} changes with each message and that of a user's rule with
+# each user, so they cannot have the flag.
+sub once_flag {
+  my ($self, $conf, $rulename) = @_;
+  return exists $conf->{capture_template_rules}->{$rulename} ||
+    exists $conf->{user_defined_rules}->{$rulename} ? '' : 'o';
 }
 
 sub capture_rules_replace {
