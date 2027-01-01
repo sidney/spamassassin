@@ -873,3 +873,5 @@ powered_by/256-powered-by-spamassassin.png
 powered_by/512-powered-by-spamassassin.png
 powered_by/LOGO_USAGE.TXT
 powered_by/powered_by_SpamAssassin-v2.psd
+META.yml                                 Module YAML meta-data (added by MakeMaker)
+META.json                                Module JSON meta-data (added by MakeMaker)
