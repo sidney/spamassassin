@@ -360,9 +360,7 @@ sub _parse_body {
         my @body_emails;
         # get all <a href="mailto:", since they don't show up on stripped_body
         my $parsed = $pms->get_uri_detail_list();
-        # Not each(): this loop can end early. Other plugins read the same hash.
-        foreach my $uri (keys %{$parsed}) {
-            my $info = $parsed->{$uri};
+        while (my($uri, $info) = each %{$parsed}) {
             if (defined $info->{types}->{a} and not defined $info->{types}->{parsed}) {
                 if ($uri =~ /^(?:(?i)mailto):$self->{email_regex}/) {
                     my $email = lc($1);

@@ -2630,12 +2630,6 @@ our $header_address_mailre = qr/
   \@ (?: [^\"\s\<\>\(\)\[\]\,\:\;]+ | \[ [\d:.]+ \] )
 /ix;
 
-# user and host of an address, neither may be empty
-# an "@" in a quoted part belongs to the user
-our $header_address_split_re = qr/
-  ( ( (?: " (?:[^"\\]++|\\.)*+ " | [^"\@]++ )++ ) \@ ( [^\@.][^\@]* ) )
-/x;
-
 # Very relaxed internal parser
 # Only handles non-nested comments in some places
 our $header_address_re = qr/^
@@ -2650,13 +2644,12 @@ our $header_address_re = qr/^
     # ... allow whitespace in localpart
     < \s*+ ( [^>\@]*+ \S+ | (?: [^>\@\s]++ | \s++ (?=[^>\@\s]) )++ | ) \s* >
     # some output duplicate enclosures..
-    # (possessive, because a row of them can be divided in very many ways.
-    # A "<" right after "\S>" was tried already as part of the enclosed email,
-    # except before a quoted string with white space)
-    (?: \s*+ < \s*+
-      (?: (?! " (?:[^"\\\s]++|\\\S)*+ " ) " (?:[^"\\<>]++|\\[^<>])*+ " (?=[^\s>]) | (?<!\S><) )
-      [^\s>]*+ (?: >++ [^\s>,;]++ (?=\s*+>) )*+ (?: \s*+ > )++
-    )*+
+    # (a "<" right after "\S>" can only reach ends tried already from
+    # earlier in the run, except through a quoted string with white space)
+    (?: \s* < \s*+ (?:
+      (?: (?<!\S><) | (?! " (?:[^"\\\s]++|\\\S)*+ " ) ) " (?:[^"\\]++|\\.)*+ " \S+ |
+      (?<!\S><) (?: \S+ | )
+    ) \s* > )*
   |
     # or standalone email or phrase
     (?:
@@ -2668,8 +2661,7 @@ our $header_address_re = qr/^
     (?<=\s) (?= [,;] | \z )
   )
   # possible comment after (no nested support here)
-  # an escaped "(" does not start one
-  (?: \s* (?<!\\) \( ( (?:[^()\\]++|\\.)*+ ) \) )?
+  (?: \s* \( ( (?:[^()\\]++|\\.)*+ ) \) )?
   # Followed by comma (semi-colon sometimes) or finish
   \s* (?: [,;] | \z )
 /ix;
@@ -2682,9 +2674,6 @@ sub parse_header_addresses {
   my ($str) = @_;
 
   return if !defined $str || $str !~ /\S/;
-
-  # Unfold, a quoted user can contain a line break
-  $str =~ s/\r?\n(?=[ \t])//g;
 
   my @results;
 
@@ -2720,17 +2709,6 @@ sub _valid_parsed_address {
   return 1;
 }
 
-# Rules and plugins expect one "@" in an address.
-# Replace each "@" in a quoted user.
-sub _replace_user_at {
-  my ($address) = @_;
-  if ($address =~ /^$header_address_split_re/) {
-    my ($user, $host) = ($2, $3);
-    return "$user\@$host" if $user =~ tr/@/_/;
-  }
-  return $address;
-}
-
 #
 # v0.1, improved internal parser, no support for comments in strange
 # places or nested comments, but handled a large corpus at least 99% the
@@ -2754,8 +2732,7 @@ sub _parse_header_addresses {
   return unless /\S/;
 
   my @results;
-  my $reread = 0;
-  while (s/$header_address_re//igsp) {
+  while (s/$header_address_re//igs) {
     my $phrase = defined $1 ? $1 :
                  defined $4 ? $4 : undef;
     my $address = defined $2 ? $2 :
@@ -2765,17 +2742,11 @@ sub _parse_header_addresses {
     my ($user, $host, $invalid);
     $invalid = 0;
 
-    # Can the regex have read far beyond this entry before it matched? That
-    # happens with a "<" in the comment and with an open quote (see below)
-    my $far = defined $comment && index($comment, '<') != -1;
-
     # Check relaxed <> capture
     if (defined $2) {
       # Remove comments (no nested support here)
       # a later start inside a failed run fails the same way
       $address =~ s/\((?:[^()\\]++|\\.)*+(?:\)|(*SKIP)(*FAIL))//gs;
-      # Remove an obsolete route, "<@relay.example:user@example.com>"
-      $address =~ s/^\@[^":<>]++:(?=$header_address_split_re)//;
       # "<a@example.com>,<>" is more than one entry
       if ($address =~ /^($header_address_mailre)>+[,;]/ &&
           _valid_parsed_address($1)) {
@@ -2785,16 +2756,6 @@ sub _parse_header_addresses {
       if ($address !~ /^$header_address_mailre$/) {
         $invalid = 1;
       }
-    }
-    elsif (${^MATCH} =~ /^(?:"(?:[^"\\]++|\\.)*+"|[^",;<]++)*+"/s) {
-      $far = 1;
-    }
-
-    # Many such entries in a long value are slow. Then remove the comments and
-    # quotes from the rest of it. Names and quoted addresses there can change.
-    if ($far && ($reread += length) > 100_000) {
-      s/\((?:[^()\\]++|\\.)*+(?:\)|(*SKIP)(*FAIL))//gs;
-      tr/"()//d;
     }
 
     # Validate some other address oddities
@@ -2822,8 +2783,7 @@ sub _parse_header_addresses {
         }
       }
       $phrase = $newphrase;
-      $phrase =~ s/^\s+//; # Trim whitespace
-      $phrase =~ s/\s+\z//;
+      $phrase =~ s/^\s+|\s+\z//gs; # Trim whitespace
 
       # If we only have phrase which looks email, swap when valid
       # Check all in one if, either swap or don't
@@ -2858,13 +2818,11 @@ sub _parse_header_addresses {
       #  $user =~ s/\s+//gs;
       #  $address = "$user\@$host";
       #}
-      $address = _replace_user_at($address);
       # Remove quotes that the localpart does not need
       $address =~ s/^"([\w!#\$%&'*+\/=?^`{|}~-]++(?:\.[\w!#\$%&'*+\/=?^`{|}~-]++)*+)"\@/$1\@/;
       # Strip sometimes seen quotes
       #$address =~ s/^'(.*?)'$/$1/;
-      $address =~ s/^$header_address_split_re.*/$1/ ||
-        $address =~ s/^(([^\@]*)\@([^\@]*)).*/$1/;
+      $address =~ s/^(([^\@]*)\@([^\@]*)).*/$1/;
       ($user, $host) = ($2, $3);
     }
 
@@ -2887,9 +2845,7 @@ sub _parse_header_addresses {
     while (/<($header_address_mailre)>/igs) {
       my $address = $1;
       next if !_valid_parsed_address($address);
-      $address = _replace_user_at($address);
-      $address =~ s/^$header_address_split_re.*/$1/ ||
-        $address =~ s/^(([^\@]*)\@([^\@]*)).*/$1/;
+      $address =~ s/^(([^\@]*)\@([^\@]*)).*/$1/;
       my ($user, $host) = ($2, $3);
       my $invalid = !is_fqdn_valid(idn_to_ascii($host), 1);
       push @results, {
@@ -2925,10 +2881,6 @@ sub _parse_header_addresses_xs {
     my $phrase = $addr->phrase;
     my $comment = $addr->comment;
     my $invalid;
-
-    if (defined $address && defined $user && $user =~ tr/@/_/) {
-      $address = Email::Address::XS::compose_address($user, $host);
-    }
 
     # Workaround Bug 5201 for Email::Address::XS
     # From: "joe+foobar@example.com"
